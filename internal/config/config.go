@@ -1,149 +1,207 @@
+// Package config reads the program's one settings file.
+//
+// Every setting is needed and no other is taken. A refusal names the setting
+// and never its value.
 package config
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"log/slog"
+	"bytes"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/netip"
+	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 
-	"github.com/joho/godotenv"
-	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/logger"
-	"github.com/spf13/viper"
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/outcome"
 )
 
-const DefaultConfigFile = "./kubelet-credential-provider-vault.yaml"
+const maxFile = 1 << 20
 
+// Configuration is the settings file, checked.
 type Configuration struct {
-	Log   LogConfiguration   `mapstructure:"log"`
-	Vault VaultConfiguration `mapstructure:"vault"`
+	Identity  IdentityConfiguration
+	Store     StoreConfiguration
+	Roots     *x509.CertPool // the only certificate authorities trusted, for both services
+	LogSocket string
 }
 
-type LogConfiguration struct {
-	File    string `mapstructure:"file"`
-	Level   string `mapstructure:"level"`
-	Enabled bool   `mapstructure:"enabled"`
+// IdentityConfiguration is the service that trades the app's cluster token.
+type IdentityConfiguration struct {
+	ConnectTo     string // the one address connected to
+	TokenEndpoint string // the URL asked for, whose host the certificate must name
 }
 
-type VaultConfiguration struct {
-	Address            string                   `mapstructure:"address"`
-	InsecureSkipVerify bool                     `mapstructure:"insecureSkipVerify"`
-	Auth               VaultAuthConfiguration   `mapstructure:"auth"`
-	Secret             VaultSecretConfiguration `mapstructure:"secret"`
+// StoreConfiguration is the store that holds the registry logins.
+type StoreConfiguration struct {
+	ConnectTo   string // the one address connected to
+	URL         string // https and the host that the certificate must name, without a path
+	Namespace   string // sent with every request
+	SignInMount string
+	SignInRole  string
+	LoginsMount string // a key-value mount, version 2
+	LoginsField string // the field that holds the Docker login document
 }
 
-type VaultAuthMethod string
-
-const (
-	VaultAuthMethodKubernetes VaultAuthMethod = "kubernetes"
+var (
+	placeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
+	fieldName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 )
 
-func (v VaultAuthMethod) IsValid() bool {
-	switch v {
-	case VaultAuthMethodKubernetes:
-		return true
-	default:
-		return false
+// New reads and checks the file. The Setting says what was refused; it is the
+// zero value when nothing was.
+func New(path string) (*Configuration, outcome.Setting) {
+	if !filepath.IsAbs(path) {
+		return nil, outcome.File
 	}
+	raw, ok := readFile(path)
+	if !ok {
+		return nil, outcome.File
+	}
+	cfg := &Configuration{}
+	var ca string
+	bad := object(raw, map[string]part{
+		"identity": {outcome.Identity, func(raw json.RawMessage) outcome.Setting {
+			return object(raw, map[string]part{
+				"connect_to":     text(outcome.IdentityConnectTo, &cfg.Identity.ConnectTo, isAddress),
+				"token_endpoint": text(outcome.IdentityEndpoint, &cfg.Identity.TokenEndpoint, isEndpoint),
+			})
+		}},
+		"store": {outcome.Store, func(raw json.RawMessage) outcome.Setting {
+			return object(raw, map[string]part{
+				"connect_to":    text(outcome.StoreConnectTo, &cfg.Store.ConnectTo, isAddress),
+				"url":           text(outcome.StoreURL, &cfg.Store.URL, isBase),
+				"namespace":     text(outcome.StoreNamespace, &cfg.Store.Namespace, placeName.MatchString),
+				"sign_in_mount": text(outcome.StoreSignInMount, &cfg.Store.SignInMount, placeName.MatchString),
+				"sign_in_role":  text(outcome.StoreSignInRole, &cfg.Store.SignInRole, fieldName.MatchString),
+				"logins_mount":  text(outcome.StoreLoginsMount, &cfg.Store.LoginsMount, placeName.MatchString),
+				"logins_field":  text(outcome.StoreLoginsField, &cfg.Store.LoginsField, fieldName.MatchString),
+			})
+		}},
+		"ca_file":    text(outcome.CAFile, &ca, filepath.IsAbs),
+		"log_socket": text(outcome.LogSocket, &cfg.LogSocket, filepath.IsAbs),
+	})
+	if bad != (outcome.Setting{}) {
+		return nil, bad
+	}
+	if cfg.Roots, ok = roots(ca); !ok {
+		return nil, outcome.CAFile
+	}
+	return cfg, outcome.Setting{}
 }
 
-type VaultAuthConfiguration struct {
-	Method VaultAuthMethod `mapstructure:"method"`
-	Mount  string          `mapstructure:"mount"`
-	Role   string          `mapstructure:"role"`
-}
-
-type VaultSecretConfiguration struct {
-	Mount string `mapstructure:"mount"`
-	Path  string `mapstructure:"path"`
-}
-
-func (c *Configuration) validate() error {
-	var errs []error
-	if c.Log.File == "" {
-		errs = append(errs, fmt.Errorf("log file is required"))
-	}
-	if c.Log.Level == "" {
-		errs = append(errs, fmt.Errorf("log level is required"))
-	} else if _, err := logger.ParseLogLevel(c.Log.Level); err != nil {
-		errs = append(errs, fmt.Errorf("log level is invalid. valid values are: debug, info, warn, error"))
-	}
-	if c.Vault.Address == "" {
-		errs = append(errs, fmt.Errorf("vault address is required"))
-	}
-	if c.Vault.Auth.Method == "" {
-		errs = append(errs, fmt.Errorf("vault auth method is required"))
-	} else if !c.Vault.Auth.Method.IsValid() {
-		errs = append(errs, fmt.Errorf("vault auth method is invalid. valid values are: %s", VaultAuthMethodKubernetes))
-	}
-	if c.Vault.Auth.Mount == "" {
-		errs = append(errs, fmt.Errorf("vault auth mount is required"))
-	}
-	if c.Vault.Auth.Role == "" {
-		errs = append(errs, fmt.Errorf("vault auth role is required"))
-	}
-	if c.Vault.Secret.Mount == "" {
-		errs = append(errs, fmt.Errorf("vault secret mount is required"))
-	}
-	if c.Vault.Secret.Path == "" {
-		errs = append(errs, fmt.Errorf("vault secret path is required"))
-	}
-	if len(errs) > 0 {
-		err := ""
-		for i, e := range errs {
-			err += e.Error()
-			if i < len(errs)-1 {
-				err += "; "
-			}
-		}
-		return errors.New(err)
-	}
-	return nil
-}
-
-func New(ctx context.Context, log logger.Logger, configFile string) (*Configuration, error) {
-	// load .env file if present
-	err := godotenv.Load()
+func readFile(path string) ([]byte, bool) {
+	f, err := os.Open(path) //gosec:disable G304
 	if err != nil {
-		var pathErr *os.PathError
-		// ignore not found error
-		if errors.As(err, &pathErr) && !os.IsNotExist(pathErr) {
-			return nil, fmt.Errorf("error loading .env file: %w", err)
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	return raw, err == nil && len(raw) <= maxFile
+}
+
+// part is one name in an object: what to call it when it is missing, and how
+// to read its value.
+type part struct {
+	name outcome.Setting
+	read func(json.RawMessage) outcome.Setting
+}
+
+// object reads a JSON object that must hold exactly the named parts, each
+// once and spelled exactly so. encoding/json alone would let a repeated name
+// win and take any capitals.
+func object(raw []byte, parts map[string]part) outcome.Setting {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return outcome.File
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		name, isName := t.(string)
+		if err != nil || !isName || seen[name] {
+			return outcome.File
 		}
-		log.Log(ctx, slog.LevelWarn, "No .env file found, using command line arguments, environment variables or config file")
-	}
-
-	// select config file
-	if configFile != "" {
-		viper.SetConfigFile(configFile)
-		log.Log(ctx, slog.LevelInfo, "Using specified config file", "file", configFile)
-	} else {
-		viper.AddConfigPath(".")
-		viper.SetConfigName("kubelet-credential-provider-vault")
-		viper.SetConfigType("yaml")
-		log.Log(ctx, slog.LevelDebug, "No config file specified, using default config file", "file", DefaultConfigFile)
-	}
-
-	// read config file
-	if err := viper.ReadInConfig(); err != nil {
-		// ignore not found error if config file is not explicitly set
-		if _, ok := err.(viper.ConfigFileNotFoundError); ok && configFile != "" {
-			return nil, fmt.Errorf("error reading config file: %w", err)
+		seen[name] = true
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return outcome.File
 		}
-	} else {
-		log.Log(ctx, slog.LevelInfo, "Loaded config file", "file", viper.ConfigFileUsed())
+		p, known := parts[name]
+		if !known {
+			return outcome.Unknown
+		}
+		if bad := p.read(value); bad != (outcome.Setting{}) {
+			return bad
+		}
 	}
-
-	// load config
-	var cfg Configuration
-	if err := viper.Unmarshal(&cfg); err != nil {
-		return nil, fmt.Errorf("could not unmarshal config: %w", err)
+	if _, err := dec.Token(); err != nil {
+		return outcome.File
 	}
-
-	// validate config
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("invalid config: %w", err)
+	if _, err := dec.Token(); err != io.EOF {
+		return outcome.File
 	}
+	missing := outcome.Setting{}
+	for name, p := range parts {
+		if !seen[name] && (missing == (outcome.Setting{}) || p.name.Name() < missing.Name()) {
+			missing = p.name
+		}
+	}
+	return missing
+}
 
-	return &cfg, nil
+func text(name outcome.Setting, to *string, good func(string) bool) part {
+	return part{name, func(raw json.RawMessage) outcome.Setting {
+		if json.Unmarshal(raw, to) != nil || *to == "" || !good(*to) {
+			return name
+		}
+		return outcome.Setting{}
+	}}
+}
+
+// isAddress takes an IP address and a port: a name would have to be looked up
+// at a third place.
+func isAddress(s string) bool {
+	a, err := netip.ParseAddrPort(s)
+	return err == nil && a.Port() != 0 && !a.Addr().IsUnspecified() && !a.Addr().IsMulticast()
+}
+
+func isURL(s string) (*url.URL, bool) {
+	u, err := url.Parse(s)
+	return u, err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil &&
+		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == ""
+}
+
+func isEndpoint(s string) bool {
+	u, ok := isURL(s)
+	return ok && len(u.Path) > 1
+}
+
+func isBase(s string) bool {
+	u, ok := isURL(s)
+	return ok && u.Path == ""
+}
+
+// roots takes a file of certificates and nothing else.
+func roots(path string) (*x509.CertPool, bool) {
+	rest, ok := readFile(path)
+	if !ok {
+		return nil, false
+	}
+	pool, n := x509.NewCertPool(), 0
+	for {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			return pool, n > 0 && len(bytes.TrimSpace(rest)) == 0
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if block.Type != "CERTIFICATE" || err != nil {
+			return nil, false
+		}
+		pool.AddCert(cert)
+		n++
+	}
 }

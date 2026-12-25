@@ -1,0 +1,282 @@
+package credentialFetcher
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/config"
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/outcome"
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/trade"
+	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
+)
+
+const (
+	// callTimeout bounds each call whole: connection, handshake and answer.
+	// There are at most four, and the kubelet waits a minute.
+	callTimeout = 5 * time.Second
+	maxAnswer   = 4 << 20
+)
+
+// StoreCredentialFetcher trades the app's cluster token for a token of the
+// app's own sign-in, signs in to the store with it, reads the one login that
+// sign-in names, and ends the sign-in.
+type StoreCredentialFetcher struct {
+	cfg       *config.Configuration
+	userAgent string
+	now       func() time.Time
+}
+
+// NewStoreCredentialFetcher returns a fetcher for the settings.
+func NewStoreCredentialFetcher(cfg *config.Configuration, userAgent string) *StoreCredentialFetcher {
+	return &StoreCredentialFetcher{cfg: cfg, userAgent: userAgent, now: time.Now}
+}
+
+// Fetch does the four calls.
+func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken, registry, repository string) (*credentialproviderV1.AuthConfig, outcome.Outcome) {
+	appToken, o := f.trade(ctx, serviceAccountToken)
+	if o.Reason != outcome.LoginServed {
+		return nil, o
+	}
+	s, o := f.signIn(ctx, appToken)
+	if o.Reason != outcome.LoginServed {
+		return nil, o
+	}
+	o.SignedIn = true
+	document, reason, status := f.read(ctx, s)
+	o.Ended = f.end(ctx, s)
+	if o.Reason = reason; reason != outcome.LoginServed {
+		if reason != outcome.NoLoginNamed {
+			o.Step, o.Status = outcome.Read, status
+		}
+		return nil, o
+	}
+	auth, reason := pick(document, registry, repository)
+	o.Reason = reason
+	return auth, o
+}
+
+// trade is the first call. LoginServed stands for "go on".
+func (f *StoreCredentialFetcher) trade(ctx context.Context, clusterToken string) (string, outcome.Outcome) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	client := trade.NewHTTPClient(f.cfg.Roots, callTimeout, f.cfg.Identity.ConnectTo)
+	r := trade.Do(ctx, client, f.cfg.Identity.TokenEndpoint, clusterToken, f.userAgent)
+	o := outcome.Outcome{Step: outcome.Trade, Status: r.Status}
+	switch r.Failure {
+	case trade.NoFailure:
+		return r.Token, outcome.Outcome{Reason: outcome.LoginServed}
+	case trade.TLS:
+		o.Reason = outcome.IdentityUntrusted
+	case trade.BadResponse:
+		o.Reason = outcome.IdentityUnreadable
+	case trade.HTTPError:
+		o.Reason = outcome.IdentityError
+		if isNo(r.Status) && !saysLater(r.OAuth) {
+			o.Reason = outcome.IdentityRefused
+			o.TokenAge = f.age(clusterToken)
+		}
+	default:
+		o.Reason = outcome.IdentityUnreachable
+	}
+	return "", o
+}
+
+// isNo reports whether a status is a decision about this app: the request is
+// not good, not signed in, not allowed, or names something that is not there.
+// Every other status but 200 is about the service itself (it is sealed, busy,
+// broken, moved) and decides nothing.
+func isNo(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	}
+	return false
+}
+
+// saysLater reports whether an OAuth error speaks of the service, whatever
+// status it came with.
+func saysLater(e trade.OAuthError) bool {
+	return e.Code() == "server_error" || e.Code() == "temporarily_unavailable"
+}
+
+// age is how old the cluster token is by its own word, 0 if it does not say.
+// The kubelet may hand over a token it has kept for most of an hour, and an
+// identity service can refuse one for its age alone: the number tells such a
+// refusal from others. Nothing is decided by it.
+func (f *StoreCredentialFetcher) age(token string) time.Duration {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return 0
+	}
+	var claims struct {
+		IssuedAt float64 `json:"iat"`
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil || json.Unmarshal(raw, &claims) != nil || claims.IssuedAt <= 0 || claims.IssuedAt > 1<<40 {
+		return 0
+	}
+	return max(0, f.now().Sub(time.Unix(int64(claims.IssuedAt), 0)))
+}
+
+// cannotCheck reports whether a store's no at the sign-in says that the store
+// could not get the identity service's keys, and so could not check the token.
+// OpenBao gives this the status of a refusal, 400, and only the words differ:
+// the first when it has no keys yet (it was just started), the second when it
+// has none for this token (they were changed). Any other words, and any words
+// it uses one day instead, are a refusal: tests/machine asks the real store.
+// The words are compared here and go nowhere.
+func cannotCheck(answer []byte) bool {
+	var a struct {
+		Errors []string `json:"errors"`
+	}
+	if json.Unmarshal(answer, &a) != nil || len(a.Errors) != 1 {
+		return false
+	}
+	return strings.HasPrefix(a.Errors[0], "error configuring token validator: keyset configuration error: ") ||
+		strings.HasPrefix(a.Errors[0], "error validating token: error verifying token signature: fetching keys ")
+}
+
+// session is a sign-in at the store, and the login it names.
+type session struct{ token, vault, name string }
+
+// signIn is the second call.
+func (f *StoreCredentialFetcher) signIn(ctx context.Context, appToken string) (session, outcome.Outcome) {
+	body, err := json.Marshal(map[string]string{"role": f.cfg.Store.SignInRole, "jwt": appToken})
+	if err != nil {
+		return session{}, outcome.Outcome{Reason: outcome.InternalError}
+	}
+	answer, reason, status := f.call(ctx, http.MethodPost, "auth/"+f.cfg.Store.SignInMount+"/login", "", body)
+	o := outcome.Outcome{Reason: reason, Step: outcome.SignIn, Status: status}
+	if reason == outcome.StoreRefused && cannotCheck(answer) {
+		o.Reason = outcome.StoreCannotCheck
+	}
+	if reason != outcome.LoginServed {
+		return session{}, o
+	}
+	var in struct {
+		Auth *struct {
+			Token    string `json:"client_token"`
+			Metadata struct {
+				Vault string `json:"vault"`
+				Name  string `json:"name"`
+			} `json:"metadata"`
+		} `json:"auth"`
+	}
+	if json.Unmarshal(answer, &in) != nil || in.Auth == nil || !isHeader(in.Auth.Token) {
+		o.Reason = outcome.StoreUnreadable
+		return session{}, o
+	}
+	return session{in.Auth.Token, in.Auth.Metadata.Vault, in.Auth.Metadata.Name}, outcome.Outcome{Reason: outcome.LoginServed}
+}
+
+// read is the third call. The two names must be plain ones: the store would
+// refuse any other path than the login's own, and none is asked for.
+func (f *StoreCredentialFetcher) read(ctx context.Context, s session) (string, outcome.Reason, int) {
+	if !isName(s.vault) || !isName(s.name) {
+		return "", outcome.NoLoginNamed, 0
+	}
+	answer, reason, status := f.call(ctx, http.MethodGet, f.cfg.Store.LoginsMount+"/data/"+s.vault+"/"+s.name, s.token, nil)
+	if reason == outcome.StoreRefused && status == http.StatusNotFound {
+		reason = outcome.LoginNotThere
+	}
+	if reason != outcome.LoginServed {
+		return "", reason, status
+	}
+	var got struct {
+		Data *struct {
+			Data map[string]json.RawMessage `json:"data"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(answer, &got) != nil || got.Data == nil {
+		return "", outcome.StoreUnreadable, status
+	}
+	var document string
+	if json.Unmarshal(got.Data.Data[f.cfg.Store.LoginsField], &document) != nil {
+		return "", outcome.LoginUnusable, status
+	}
+	return document, outcome.LoginServed, status
+}
+
+// end is the last call: the store's token is of no use after it.
+func (f *StoreCredentialFetcher) end(ctx context.Context, s session) bool {
+	_, reason, _ := f.call(ctx, http.MethodPost, "auth/token/revoke-self", s.token, []byte("{}"))
+	return reason == outcome.LoginServed
+}
+
+// call asks the store for one path. It returns the answer's body, whether the
+// store said yes (LoginServed), no (StoreRefused) or nothing, and the status.
+// A transport error's text is dropped here.
+func (f *StoreCredentialFetcher) call(ctx context.Context, method, path, token string, body []byte) ([]byte, outcome.Reason, int) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	base, err := url.Parse(f.cfg.Store.URL)
+	if err != nil {
+		return nil, outcome.InternalError, 0
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base.JoinPath("v1", path).String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, outcome.InternalError, 0
+	}
+	req.Header.Set("User-Agent", f.userAgent)
+	req.Header.Set("X-Vault-Namespace", f.cfg.Store.Namespace)
+	if token != "" {
+		req.Header.Set("X-Vault-Token", token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := trade.NewHTTPClient(f.cfg.Roots, callTimeout, f.cfg.Store.ConnectTo).Do(req)
+	if err != nil {
+		if trade.Classify(err) == trade.TLS {
+			return nil, outcome.StoreUntrusted, 0
+		}
+		return nil, outcome.StoreUnreachable, 0
+	}
+	defer func() { _ = resp.Body.Close() }()
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
+	switch {
+	case isNo(resp.StatusCode):
+		return answer, outcome.StoreRefused, resp.StatusCode
+	case resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent:
+		return nil, outcome.StoreError, resp.StatusCode
+	case err != nil || len(answer) > maxAnswer:
+		return nil, outcome.StoreUnreadable, resp.StatusCode
+	}
+	return answer, outcome.LoginServed, resp.StatusCode
+}
+
+// isName takes what a vault or a login can be called. The word that stands
+// for "no login", "-", is none.
+func isName(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	letters := false
+	for _, c := range []byte(s) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+			letters = true
+		case c == '-', c == '_', c == '.':
+		default:
+			return false
+		}
+	}
+	return letters
+}
+
+// isHeader takes what can stand in a header as one word.
+func isHeader(s string) bool {
+	for _, c := range []byte(s) {
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return s != ""
+}

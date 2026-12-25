@@ -10,14 +10,10 @@ import (
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
-type StdIOCommunicationInterface struct {
-	lastResponse *credentialproviderV1.CredentialProviderResponse
-}
+type StdIOCommunicationInterface struct{}
 
 func NewStdIOCommunicationInterface() CommunicationInterface {
-	return &StdIOCommunicationInterface{
-		lastResponse: nil,
-	}
+	return &StdIOCommunicationInterface{}
 }
 
 func (p *StdIOCommunicationInterface) ReadRequest(ctx context.Context) (*credentialproviderV1.CredentialProviderRequest, error) {
@@ -79,9 +75,6 @@ func (p *StdIOCommunicationInterface) ReadRequest(ctx context.Context) (*credent
 }
 
 func (p *StdIOCommunicationInterface) WriteResponse(ctx context.Context, response *credentialproviderV1.CredentialProviderResponse) error {
-	// set last response
-	p.lastResponse = response
-
 	// marshal the response
 	data, err := json.Marshal(response)
 	if err != nil {
@@ -89,11 +82,9 @@ func (p *StdIOCommunicationInterface) WriteResponse(ctx context.Context, respons
 	}
 
 	// write to stdout
-	fmt.Println(string(data))
+	if _, err := fmt.Println(string(data)); err != nil {
+		return fmt.Errorf("failed to write to stdout: %w", err)
+	}
 
 	return nil
-}
-
-func (p *StdIOCommunicationInterface) LastResponse() *credentialproviderV1.CredentialProviderResponse {
-	return p.lastResponse
 }
