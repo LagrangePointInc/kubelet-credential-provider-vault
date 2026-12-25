@@ -38,16 +38,23 @@ func (w *world) fullLog() string {
 		w.t.Fatal(err)
 	}
 	w.t.Cleanup(func() { _ = l.Close() })
-	c, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: p, Net: "unixgram"})
-	if err != nil {
-		w.t.Fatal(err)
+	// It is full when a new sender cannot leave even its first line. One sender
+	// may run out of its own buffer long before.
+	for range 1000 {
+		c, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: p, Net: "unixgram"})
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		w.t.Cleanup(func() { _ = c.Close() })
+		for n := 0; err == nil; n++ {
+			_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			if _, err = c.Write([]byte("x")); err != nil && n == 0 {
+				return p
+			}
+		}
 	}
-	w.t.Cleanup(func() { _ = c.Close() })
-	for err == nil {
-		_ = c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-		_, err = c.Write([]byte("x"))
-	}
-	return p
+	w.t.Fatal("the log still takes lines")
+	return ""
 }
 
 // Every wait at its longest at once: the settings come late, every address
