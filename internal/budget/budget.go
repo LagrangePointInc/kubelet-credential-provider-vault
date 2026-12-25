@@ -5,6 +5,10 @@
 // kubelet reads the answer when the program has ended, and drops it when the
 // program failed. So the answer comes before all that can wait and is not part
 // of it: the sign-in's end and the log.
+//
+// Time that runs out is "nobody refused" in one case only: the services used it
+// up, in the calls that decide. Time that the program lost itself, before the
+// calls, between them or after them, fails the run.
 package budget
 
 import "time"
@@ -34,6 +38,9 @@ const (
 	// Call is one call to one address whole: connection, handshake and answer.
 	// The end of the sign-in has as much for all addresses together.
 	Call = 4 * time.Second
+	// Own is the program's own work between the calls that decide. When it took
+	// more, the program was held up, and a silence is not the service's.
+	Own = time.Second
 	// Connect is a connection, and then the handshake: an address that is
 	// switched off costs this and not a whole call.
 	Connect = 2 * time.Second
@@ -71,7 +78,7 @@ var Table = []Phase{
 	{"begin", Begin, 0, 0},
 	// One address for each service, at its slowest, is heard to the end: a
 	// service that says no is never reported as down for want of time.
-	{"decide", Decide, 3 * Call, time.Second},
+	{"decide", Decide, 3 * Call, Own},
 	{"answer", Answer, 0, time.Second},
 	{"end", End, Call, time.Second},
 	{"log", Log, Line, time.Second},

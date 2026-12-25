@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -42,6 +43,7 @@ func NewStoreCredentialFetcher(cfg *config.Configuration, userAgent string) *Sto
 type road struct {
 	addresses []string
 	at, moved int
+	took      time.Duration // by its calls, each counted for no longer than it may last
 }
 
 // ask makes one call, at the next address after every one that was down. The
@@ -49,7 +51,13 @@ type road struct {
 // the next one could undo it. When all were down, the last one's reason
 // stands. Once the time is up, every further call fails at once.
 func (r *road) ask(call func(address string) outcome.Reason) {
-	for tried := 1; call(r.addresses[r.at]).Kind() == outcome.Down && tried < len(r.addresses); tried++ {
+	for tried := 1; ; tried++ {
+		begun := time.Now()
+		reason := call(r.addresses[r.at])
+		r.took += min(time.Since(begun), budget.Call)
+		if reason.Kind() != outcome.Down || tried == len(r.addresses) {
+			return
+		}
 		r.at = (r.at + 1) % len(r.addresses)
 		r.moved++
 	}
@@ -75,7 +83,9 @@ func (f *StoreCredentialFetcher) client(address string) *http.Client {
 }
 
 // Fetch makes the three calls that decide. It asks nobody when they begin too
-// late: a service that would say no could then be reported as down.
+// late: a service that would say no could then be reported as down. For the same
+// reason it says "down" only when the services had their time: not when a signal
+// stopped the program, or when it was held up for longer than budget.Own.
 func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken, registry, repository string) (auth *credentialproviderV1.AuthConfig, o outcome.Outcome, end func(context.Context, *outcome.Outcome)) {
 	identity, store := &road{addresses: f.cfg.Identity.ConnectTo}, &road{addresses: f.cfg.Store.ConnectTo}
 	deadline, ok := ctx.Deadline()
@@ -85,6 +95,13 @@ func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken,
 	if time.Until(deadline) < budget.Decide-budget.Begin {
 		return nil, outcome.Outcome{Reason: outcome.RequestRefused}, nil
 	}
+	begun := time.Now()
+	defer func() {
+		own := time.Since(begun) - identity.took - store.took
+		if o.Reason.Kind() == outcome.Down && (own > budget.Own || errors.Is(ctx.Err(), context.Canceled)) {
+			o.Reason = outcome.OutOfTime
+		}
+	}()
 	appToken, o := f.trade(ctx, identity, serviceAccountToken)
 	if o.Reason != outcome.LoginServed {
 		o.Moved = identity.moved

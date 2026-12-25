@@ -3,6 +3,7 @@ package cmd_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -205,39 +206,55 @@ func TestStuck(t *testing.T) {
 	}
 }
 
-// A signal ends the calls and not the answer: nobody refused. Several runs, as
-// a program that let the two race would pass one.
-func TestSignal(t *testing.T) {
+// A program that was itself stopped, by a signal or by a machine that did not
+// run it, does not know what a service would have said. It fails, and never
+// answers as if the service were down. Several signals, as a program that let
+// the two race would pass one.
+func TestStopped(t *testing.T) {
 	t.Parallel()
 	for range 8 {
-		signaled(t)
+		stopped(t, "trade", func(p *os.Process) error { return p.Signal(syscall.SIGTERM) })
+		stopped(t, "read", func(p *os.Process) error { return p.Signal(syscall.SIGTERM) })
 	}
+	stopped(t, "trade", func(p *os.Process) error {
+		err := p.Signal(syscall.SIGSTOP)
+		time.Sleep(budget.Call + budget.Own + time.Second)
+		return errors.Join(err, p.Signal(syscall.SIGCONT))
+	})
 }
 
-func signaled(t *testing.T) {
+// stopped does something to the program while it waits for the answer to a call.
+func stopped(t *testing.T, call string, stop func(*os.Process) error) {
 	t.Helper()
 	w := newWorld(t)
 	asked := make(chan bool, 1)
-	w.onTrade = func(rw http.ResponseWriter, r *http.Request) {
+	wait := func(rw http.ResponseWriter, r *http.Request) {
 		asked <- true
 		silent(rw, r)
+	}
+	if call == "read" {
+		w.onRead = wait
+	} else {
+		w.onTrade = wait
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
-	var stdout bytes.Buffer
-	cmd.Stdin, cmd.Stdout, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, kubeletEnv
+	var stdout, stderr bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, &stderr, kubeletEnv
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	<-asked
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := stop(cmd.Process); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatal(err)
+	_ = cmd.Wait()
+	line := stderr.String()
+	if cmd.ProcessState.ExitCode() != 1 || stdout.Len() != 0 || !strings.HasPrefix(line, "outcome=out_of_time step="+call+" ") {
+		t.Errorf("%s: code %d, %d bytes of an answer, %q", call, cmd.ProcessState.ExitCode(), stdout.Len(), line)
 	}
-	if e, ok := (result{stdout: stdout.String()}).entries(t)[registry]; !ok || e.Username != "" {
-		t.Error("not one entry without a login")
+	if ended := strings.Contains(line, " sign_in_ended=true "); ended != (call == "read") {
+		t.Errorf("%s: %q, want a sign-in that was made ended", call, line)
 	}
 }

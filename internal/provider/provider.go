@@ -61,7 +61,7 @@ func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) ou
 		o.Reason = outcome.AnswerUnsent
 	}
 	if end != nil {
-		ending, cancel := context.WithDeadline(ctx, start.Add(budget.End))
+		ending, cancel := context.WithDeadline(context.WithoutCancel(ctx), start.Add(budget.End))
 		defer cancel()
 		end(ending, &o)
 	}
@@ -69,7 +69,8 @@ func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) ou
 }
 
 // answer hands the kubelet the entry for one registry, and reports whether it
-// took all of it. A signal that stops the calls does not stop the answer.
+// took all of it. A signal stops the calls that decide, and neither the answer
+// to one that was heard nor the end of the sign-in.
 func (k *KubeletCredentialProvider) answer(ctx context.Context, start time.Time, registry string, authConfig *credentialproviderV1.AuthConfig) bool {
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), start.Add(budget.Answer))
 	defer cancel()

@@ -54,7 +54,7 @@ var (
 	LoginNotThere      = Reason{17} // the login it names is not in the store
 	LoginUnusable      = Reason{18} // it is there, and is no Docker login document with a user and a password
 	LoginOtherRegistry = Reason{19} // it holds nothing for this image's registry
-	OutOfTime          = Reason{20} // something else than a service kept the program waiting to its limit
+	OutOfTime          = Reason{20} // the program was stopped or held up, by something else than a service
 )
 
 var rows = [...]row{

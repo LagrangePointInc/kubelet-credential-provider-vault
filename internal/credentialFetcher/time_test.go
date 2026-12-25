@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,7 +37,8 @@ import (
 // slowKubelet hands the request over late and takes the answer slowly.
 type slowKubelet struct {
 	request, answer time.Duration
-	deaf            bool // both take their time, whatever the limit
+	deaf            bool          // both take their time, whatever the limit
+	hold            time.Duration // how long the program itself stands still in its first call
 
 	answered time.Time // zero when there was no answer
 }
@@ -65,6 +68,21 @@ func (k *slowKubelet) WriteResponse(ctx context.Context, _ *credentialproviderV1
 	case <-late:
 		return ctx.Err()
 	}
+}
+
+// holding makes the program stand still in its first call, where net/http looks
+// for a trace in the context: as on a machine that does not run it.
+type holding struct {
+	context.Context
+	hold time.Duration
+	held atomic.Bool
+}
+
+func (h *holding) Value(key any) any {
+	if fmt.Sprintf("%T", key) == "httptrace.clientEventContextKey" && !h.held.Swap(true) {
+		time.Sleep(h.hold)
+	}
+	return h.Context.Value(key)
 }
 
 // queued is one end of a pipe that takes what is written without waiting for
@@ -233,7 +251,7 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 		return ours, nil
 	})
 	time.Sleep(before)
-	o = provider.NewKubeletCredentialProvider(k, f).Run(t.Context(), start)
+	o = provider.NewKubeletCredentialProvider(k, f).Run(&holding{Context: t.Context(), hold: k.hold}, start)
 	took = time.Since(start)
 	time.Sleep(time.Second) // a call that was just cut off may still have opened a connection
 	mu.Lock()
@@ -328,6 +346,26 @@ func TestBegin(t *testing.T) {
 			}
 			if !c.deaf && took > max(c.before, budget.Begin) {
 				t.Errorf("%s: it waited %v", c.what, took)
+			}
+		})
+	}
+}
+
+// "Down" is said only when the services had their time. When the program itself
+// used up more than its own part of it, the run fails instead.
+func TestOwnTime(t *testing.T) {
+	t.Parallel()
+	for hold, want := range map[time.Duration]outcome.Reason{
+		0:                                outcome.IdentityUnreachable,
+		budget.Call + budget.Own:         outcome.IdentityUnreachable,
+		budget.Call + budget.Own + 1:     outcome.OutOfTime,
+		budget.Decide - budget.Begin + 1: outcome.OutOfTime,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			k := &slowKubelet{hold: hold}
+			took, o, _, _ := timed(t, 0, k, []string{silent}, []string{late})
+			if o.Reason != want || k.answered.IsZero() != (want == outcome.OutOfTime) {
+				t.Errorf("held for %v: %s after %v, want %s", hold, o.Line(), took, want.Name())
 			}
 		})
 	}

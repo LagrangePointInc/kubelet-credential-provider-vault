@@ -32,6 +32,9 @@ that the account fetched before only if the program answers. So the program tell
 - **Somebody refused** (the token endpoint or the store said no, no login is named, it is not there, or it is for another
   registry): it fails. An app whose right was taken away does not start, even if the image is on the machine.
 
+**The program's own lost time is never "nobody refused".** When it began too late, was stopped by a signal, or was held up for more
+than a second between or beyond its calls, it fails (`request_refused`, `out_of_time`), and the kubelet tries again.
+
 Whoever can take away a right and silence the store at once is not stopped from starting an image that is already there.
 
 ## More than one address
@@ -44,7 +47,8 @@ outside a list is refused.
 - **A refusal is final.** It is never asked again at another address, and an address that was down before does not soften it.
 - After the sign-in, the store is asked first where it answered.
 
-An address that is switched off costs 2 seconds, and a call to one address has 4.
+An address that is switched off costs 2 seconds, and a call to one address has 4. Several silent ones can use up the time before
+the last is asked. That is "nobody refused" too: the services were silent, and an app must not stay down for it.
 
 ## Time
 
@@ -58,7 +62,7 @@ has ended. Counted from the start:
 | 20 | the kubelet has taken the whole answer, or the run fails |
 | 25 | ending the sign-in is cut off; it has 4 seconds at most |
 | 27 | the log has taken the line, or does not get it; it has 1 second at most |
-| 28 | the program ends whatever it still waits for (a file, or a reader of its standard error): `out_of_time` |
+| 28 | the program ends whatever it still waits for (a file, or a reader of its standard error) |
 | 30 | it is gone. The 2 seconds are for the system, to start it and to clear it away |
 
 **It exits with 0 when the kubelet has the whole answer, and only then**, whatever comes after: the kubelet drops the answer of a program
