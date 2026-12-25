@@ -269,7 +269,7 @@ func TestLostAddress(t *testing.T) {
 
 // The worst that addresses can do, three for each service that take a request
 // and say nothing: the kubelet has its answer within the promised 30 seconds,
-// by its own clock.
+// by its own clock. TestPromisedTime does the same without a real clock.
 func TestTimeInAll(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
