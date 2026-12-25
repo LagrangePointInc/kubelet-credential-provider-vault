@@ -13,6 +13,17 @@ import (
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
+const (
+	// promised is the time from the program's start to its end, whatever the
+	// services do: half of the minute that the kubelet waits. The kubelet reads
+	// the answer only when the program has ended, so that all of it counts.
+	promised = 30 * time.Second
+	// kept is what is left of it for what waits for no service: the system's
+	// starting of the program, the answer, and the line in the log, which may
+	// take a second.
+	kept = 3 * time.Second
+)
+
 // KubeletCredentialProvider answers one request of the kubelet.
 type KubeletCredentialProvider struct {
 	communicationInterface communicationInterface.CommunicationInterface
@@ -37,7 +48,12 @@ func NewKubeletCredentialProvider(communicationInterface communicationInterface.
 // provider answered with an entry, so a failure here would keep an app down
 // whose image is on the machine. The empty entry opens nothing: a registry
 // treats it as no login.
-func (k *KubeletCredentialProvider) Run(ctx context.Context) outcome.Outcome {
+//
+// start is when the program started. The one deadline is counted from there,
+// and every wait's share is cut from it.
+func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) outcome.Outcome {
+	ctx, cancel := context.WithDeadline(ctx, start.Add(promised-kept))
+	defer cancel()
 	request, err := k.communicationInterface.ReadRequest(ctx)
 	if err != nil || request.ServiceAccountToken == "" {
 		return outcome.Outcome{Reason: outcome.RequestRefused}

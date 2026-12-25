@@ -19,12 +19,8 @@ import (
 )
 
 const (
-	// The kubelet waits a minute. The program is done in half of it: the three
-	// calls that decide have decideTimeout together, the end of the sign-in has
-	// callTimeout, however many addresses there are.
-	decideTimeout = 25 * time.Second
 	// callTimeout bounds one call to one address whole: connection, handshake
-	// and answer.
+	// and answer. The end of the sign-in has as much for all addresses together.
 	callTimeout = 5 * time.Second
 	// connectTimeout bounds the connection and then the handshake: an address
 	// that is switched off costs this and not callTimeout.
@@ -39,6 +35,8 @@ type StoreCredentialFetcher struct {
 	cfg       *config.Configuration
 	userAgent string
 	now       func() time.Time
+	// dial is the network, or what a test puts in its place.
+	dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // NewStoreCredentialFetcher returns a fetcher for the settings.
@@ -70,6 +68,9 @@ func (f *StoreCredentialFetcher) client(address string) *http.Client {
 	c := trade.NewHTTPClient(f.cfg.Roots, callTimeout, address)
 	if t, ok := c.Transport.(*http.Transport); ok {
 		dial := t.DialContext
+		if f.dial != nil {
+			dial = func(ctx context.Context, network, _ string) (net.Conn, error) { return f.dial(ctx, network, address) }
+		}
 		t.DialContext = func(ctx context.Context, network, host string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 			defer cancel()
@@ -80,7 +81,9 @@ func (f *StoreCredentialFetcher) client(address string) *http.Client {
 	return c
 }
 
-// Fetch does the four calls.
+// Fetch does the four calls before the context's deadline. The three that
+// decide leave the end of the sign-in its share, however many addresses there
+// are.
 func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken, registry, repository string) (*credentialproviderV1.AuthConfig, outcome.Outcome) {
 	identity, store := &road{addresses: f.cfg.Identity.ConnectTo}, &road{addresses: f.cfg.Store.ConnectTo}
 	auth, o := f.fetch(ctx, identity, store, serviceAccountToken, registry, repository)
@@ -89,7 +92,11 @@ func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken,
 }
 
 func (f *StoreCredentialFetcher) fetch(ctx context.Context, identity, store *road, serviceAccountToken, registry, repository string) (*credentialproviderV1.AuthConfig, outcome.Outcome) {
-	deciding, cancel := context.WithTimeout(ctx, decideTimeout)
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil, outcome.Outcome{Reason: outcome.InternalError}
+	}
+	deciding, cancel := context.WithDeadline(ctx, deadline.Add(-callTimeout))
 	defer cancel()
 	appToken, o := f.trade(deciding, identity, serviceAccountToken)
 	if o.Reason != outcome.LoginServed {

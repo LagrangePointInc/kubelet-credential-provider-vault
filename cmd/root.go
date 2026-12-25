@@ -25,6 +25,7 @@ const version = "0.1.0"
 //	kubelet-credential-provider-vault --config /absolute/path.json
 //	kubelet-credential-provider-vault --version
 func Execute() int {
+	start := time.Now() // before anything else: the program's time is counted from here
 	confined := confine.Start()
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "--version":
@@ -34,9 +35,8 @@ func Execute() int {
 		fmt.Fprintln(os.Stderr, "usage: "+outcome.Name+" --config /absolute/path.json | --version")
 		return 2
 	}
-	start := time.Now()
 	logSocket := ""
-	o := run(confined, os.Args[2], &logSocket)
+	o := run(start, confined, os.Args[2], &logSocket)
 	o.Took = time.Since(start)
 	logged := logSocket != "" && o.Log(logSocket)
 	failed := o.Reason.Kind() == outcome.Refused
@@ -52,7 +52,7 @@ func Execute() int {
 	return 0
 }
 
-func run(confined bool, configFile string, logSocket *string) (o outcome.Outcome) {
+func run(start time.Time, confined bool, configFile string, logSocket *string) (o outcome.Outcome) {
 	defer func() {
 		if recover() != nil { // what was recovered may hold anything, and is dropped
 			o = outcome.Outcome{Reason: outcome.InternalError}
@@ -71,5 +71,5 @@ func run(confined bool, configFile string, logSocket *string) (o outcome.Outcome
 	return provider.NewKubeletCredentialProvider(
 		communicationInterface.NewStdIOCommunicationInterface(),
 		credentialFetcher.NewStoreCredentialFetcher(cfg, outcome.Name+"/"+version),
-	).Run(ctx)
+	).Run(ctx, start)
 }
