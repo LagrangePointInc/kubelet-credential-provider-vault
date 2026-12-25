@@ -13,15 +13,13 @@ import (
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
+// Both are counted from the program's start; README.md, "Time", has them all.
 const (
-	// promised is the time from the program's start to its end, whatever the
-	// services do: half of the minute that the kubelet waits. The kubelet reads
-	// the answer only when the program has ended, so that all of it counts.
-	promised = 30 * time.Second
-	// kept is what is left of it for what waits for no service: the system's
-	// starting of the program, the answer, and the line in the log, which may
-	// take a second.
-	kept = 3 * time.Second
+	// requestBy leaves the calls that decide 15 seconds at least. With less, a
+	// service that would say no could be reported as down.
+	requestBy = 7 * time.Second
+	// servicesUntil is when the last call is cut off.
+	servicesUntil = 27 * time.Second
 )
 
 // KubeletCredentialProvider answers one request of the kubelet.
@@ -49,13 +47,14 @@ func NewKubeletCredentialProvider(communicationInterface communicationInterface.
 // whose image is on the machine. The empty entry opens nothing: a registry
 // treats it as no login.
 //
-// start is when the program started. The one deadline is counted from there,
-// and every wait's share is cut from it.
+// start is when the program started.
 func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) outcome.Outcome {
-	ctx, cancel := context.WithDeadline(ctx, start.Add(promised-kept))
+	ctx, cancel := context.WithDeadline(ctx, start.Add(servicesUntil))
 	defer cancel()
-	request, err := k.communicationInterface.ReadRequest(ctx)
-	if err != nil || request.ServiceAccountToken == "" {
+	inTime, cancel := context.WithDeadline(ctx, start.Add(requestBy))
+	defer cancel()
+	request, err := k.communicationInterface.ReadRequest(inTime)
+	if err != nil || inTime.Err() != nil || request.ServiceAccountToken == "" {
 		return outcome.Outcome{Reason: outcome.RequestRefused}
 	}
 	registry, repository, ok := splitImage(request.Image)

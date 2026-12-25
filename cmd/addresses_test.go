@@ -267,28 +267,6 @@ func TestLostAddress(t *testing.T) {
 	}
 }
 
-// The worst that addresses can do, three for each service that take a request
-// and say nothing: the kubelet has its answer within the promised 30 seconds,
-// by its own clock. TestPromisedTime does the same without a real clock.
-func TestTimeInAll(t *testing.T) {
-	t.Parallel()
-	w := newWorld(t)
-	w.roads("identity", w.another("identity", "i1", silent, tradePath), w.another("identity", "i2", silent, tradePath), w.good("identity"))
-	w.roads("store", w.another("store", "s1", silent, signInPath, readPath, endPath), w.another("store", "s2", silent, signInPath, readPath, endPath),
-		w.another("store", "s3", silent, readPath, endPath))
-	r := w.run(imageName)
-	if r.code != 0 || r.field("outcome") != "store_unreachable" || r.field("sign_in_ended") != "false" {
-		t.Errorf("code %d, %q", r.code, r.line())
-	}
-	if e, ok := r.entries(t)[registry]; !ok || e.Username != "" {
-		t.Error("not one entry without a login")
-	}
-	if r.took < 26*time.Second || r.took > 30*time.Second {
-		t.Errorf("it took %v, want about 27 seconds and never more than 30", r.took)
-	}
-	t.Logf("it took %v", r.took)
-}
-
 // The end of the sign-in decides nothing: all addresses together have the five
 // seconds of one, and the app has its login.
 func TestSilentEnd(t *testing.T) {

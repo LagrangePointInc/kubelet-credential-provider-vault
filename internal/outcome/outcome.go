@@ -54,6 +54,7 @@ var (
 	LoginNotThere      = Reason{17} // the login it names is not in the store
 	LoginUnusable      = Reason{18} // it is there, and is no Docker login document with a user and a password
 	LoginOtherRegistry = Reason{19} // it holds nothing for this image's registry
+	OutOfTime          = Reason{20} // something else than a service kept the program waiting to its limit
 )
 
 var rows = [...]row{
@@ -63,6 +64,7 @@ var rows = [...]row{
 	{"store_unreachable", Down}, {"store_untrusted", Down}, {"store_error", Down}, {"store_unreadable", Down}, {"store_refused", Refused},
 	{"store_cannot_check", Down},
 	{"no_login_named", Refused}, {"login_not_there", Refused}, {"login_unusable", Refused}, {"login_for_another_registry", Refused},
+	{"out_of_time", Refused},
 }
 
 // Name returns the reason's fixed word.

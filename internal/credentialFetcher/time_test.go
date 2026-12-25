@@ -1,6 +1,7 @@
 package credentialFetcher_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -26,8 +27,10 @@ import (
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
-// promised is what the README says: from the program's start to its end.
-const promised = 30 * time.Second
+// answerBy leaves the program a second of its 30 for its start and its end. The
+// 30 themselves are held on the built program, in cmd/time_test.go: here is what
+// the services can do, in many more ways than a real clock has time for.
+const answerBy = 29 * time.Second
 
 // slowKubelet hands the request over late and takes the answer slowly.
 type slowKubelet struct {
@@ -50,6 +53,53 @@ func (k *slowKubelet) WriteResponse(context.Context, *credentialproviderV1.Crede
 	return nil
 }
 
+// queued is one end of a pipe that takes what is written without waiting for
+// the other end to read, as the network does. Without it, two ends that say
+// goodbye at once wait for each other under a lock, and the test's clock stands.
+type queued struct {
+	net.Conn
+	out  chan []byte
+	done chan bool
+	once sync.Once
+}
+
+func newQueued(c net.Conn) *queued {
+	q := &queued{Conn: c, out: make(chan []byte, 99), done: make(chan bool)}
+	go func() {
+		defer func() { _ = c.Close() }()
+		for open := true; open || len(q.out) > 0; {
+			select {
+			case b := <-q.out:
+				_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if _, err := c.Write(b); err != nil {
+					return
+				}
+			case <-q.done:
+				open = false
+				if len(q.out) == 0 {
+					return
+				}
+			}
+		}
+	}()
+	return q
+}
+
+func (q *queued) Write(b []byte) (int, error) {
+	select {
+	case <-q.done:
+		return 0, net.ErrClosed
+	case q.out <- bytes.Clone(b):
+		return len(b), nil
+	}
+}
+func (q *queued) SetWriteDeadline(time.Time) error { return nil }
+func (q *queued) SetDeadline(t time.Time) error    { return q.SetReadDeadline(t) }
+func (q *queued) Close() error {
+	q.once.Do(func() { close(q.done) })
+	return nil
+}
+
 // oneConn is a listener with one connection.
 type oneConn struct{ c chan net.Conn }
 
@@ -68,6 +118,7 @@ const (
 	silent = "silent" // it takes the request and never answers
 	broken = "broken" // it says 502 at the last moment
 	late   = "late"   // it gives the good answer at the last moment
+	no     = "no"     // it refuses at once
 )
 
 const almost = 4900 * time.Millisecond // of the 5 seconds that a call may take
@@ -114,7 +165,7 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 		}
 		ours, theirs := net.Pipe()
 		l := oneConn{make(chan net.Conn, 1)}
-		l.c <- theirs
+		l.c <- newQueued(theirs)
 		close(l.c)
 		s := &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -124,6 +175,10 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 			}
 			if does[address] == silent {
 				<-r.Context().Done()
+				return
+			}
+			if does[address] == no {
+				rw.WriteHeader(403)
 				return
 			}
 			time.Sleep(almost)
@@ -146,7 +201,7 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 		go func() {
 			_ = s.Serve(tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}))
 		}()
-		return ours, nil
+		return newQueued(ours), nil
 	})
 	time.Sleep(before)
 	o = provider.NewKubeletCredentialProvider(k, f).Run(t.Context(), start)
@@ -160,7 +215,7 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 	return took, o, len(asked) > 0
 }
 
-// The promise, held on a controlled clock: whatever three addresses of each
+// The time, held on a controlled clock: whatever three addresses of each
 // service do, and with a slow start, a slow answer and a slow log.
 func TestPromisedTime(t *testing.T) {
 	t.Parallel()
@@ -181,8 +236,8 @@ func TestPromisedTime(t *testing.T) {
 				k := &slowKubelet{request: request, answer: answer}
 				took, o, endAsked := timed(t, start, k, identity, store)
 				took += logged
-				if longest = max(longest, took); took > promised {
-					t.Errorf("%v %v: %v from start to end, promised %v (%s)", identity, store, took, promised, o.Line())
+				if longest = max(longest, took); took > answerBy {
+					t.Errorf("%v %v: %v from start to end, want %v (%s)", identity, store, took, answerBy, o.Line())
 				}
 				if !k.answered || o.Reason.Kind() == outcome.Refused {
 					t.Errorf("%v %v: no answer, though nobody refused (%s)", identity, store, o.Line())
@@ -196,19 +251,32 @@ func TestPromisedTime(t *testing.T) {
 			})
 		}
 	}
-	if longest < promised-2*time.Second || ended == 0 {
+	if longest < answerBy-time.Second || ended == 0 {
 		t.Errorf("the longest took %v and %d sign-ins were ended: the worst was not reached", longest, ended)
 	}
 	t.Logf("%d runs, the longest %v", 5*len(roads), longest)
 }
 
-// A request that never comes does not hold the program either.
-func TestNoRequestInTime(t *testing.T) {
+// A request is taken only while the calls that decide have their least time.
+// One that comes later is refused before anybody is asked: a service that would
+// say no must not be reported as down.
+func TestLateRequest(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		k := &slowKubelet{request: time.Hour}
-		if took, o, _ := timed(t, 0, k, []string{late}, []string{late}); took > promised || o.Reason != outcome.RequestRefused || k.answered {
-			t.Errorf("%v, %s", took, o.Line())
+	for _, c := range []struct {
+		after  time.Duration
+		reason outcome.Reason
+	}{
+		{23 * time.Second, outcome.RequestRefused}, {0, outcome.IdentityRefused}, {6900 * time.Millisecond, outcome.IdentityRefused},
+		{7100 * time.Millisecond, outcome.RequestRefused}, {21 * time.Second, outcome.RequestRefused}, {time.Hour, outcome.RequestRefused},
+	} {
+		for what, k := range map[string]struct{ before, request time.Duration }{"the request": {0, c.after}, "the settings": {c.after, 0}} {
+			synctest.Test(t, func(t *testing.T) {
+				kubelet := &slowKubelet{request: k.request}
+				took, o, _ := timed(t, k.before, kubelet, []string{no}, []string{late})
+				if o.Reason != c.reason || kubelet.answered || (what == "the request" && took > 7*time.Second+time.Millisecond) {
+					t.Errorf("%s after %v: %s after %v, want %s", what, c.after, o.Line(), took, c.reason.Name())
+				}
+			})
 		}
-	})
+	}
 }

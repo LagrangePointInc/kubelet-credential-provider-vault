@@ -43,9 +43,21 @@ outside a list is refused.
 - **A refusal is final.** It is never asked again at another address, and an address that was down before does not soften it.
 - After the sign-in, the store is asked first where it answered.
 
-An address that is switched off costs 2 seconds, and a call to one address has 5. **The program ends within 30 seconds of its
-start**, half of what the kubelet waits: the three calls that decide are cut off after 22, ending the sign-in after 27, and 3 are
-kept for the start, the answer and the log. On a machine too busy to run the program at all, no program can promise that.
+An address that is switched off costs 2 seconds, and a call to one address has 5.
+
+## Time
+
+**The program ends within 30 seconds of its start**, half of what the kubelet waits. The kubelet reads the answer when the program
+has ended. Counted from the start:
+
+| Second | What |
+|---|---|
+| 7 | the settings and the request must be there, or the run fails before anybody is asked: the calls that decide have 15 seconds at least |
+| 22 | the three calls that decide are cut off, as "nobody refused" |
+| 27 | ending the sign-in is cut off |
+| 29 | the program ends whatever it still waits for (a file, the answer's or the log's reader), as a failure: `out_of_time` |
+
+On a machine too busy to run the program at all, no program can promise that.
 
 ## The log
 

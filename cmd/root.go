@@ -19,6 +19,10 @@ import (
 
 const version = "0.1.0"
 
+// limit ends the program whatever it waits for: a second less than the 30 that
+// it promises, for the system to start it and to clear it away.
+const limit = 29 * time.Second
+
 // Execute runs the program and returns its exit code: 0 when the kubelet got
 // an answer, 1 when it got none, 2 for a command line that is none.
 //
@@ -26,6 +30,11 @@ const version = "0.1.0"
 //	kubelet-credential-provider-vault --version
 func Execute() int {
 	start := time.Now() // before anything else: the program's time is counted from here
+	time.AfterFunc(limit, func() {
+		go fmt.Fprintln(os.Stderr, outcome.Outcome{Reason: outcome.OutOfTime, Took: limit}.Line()) // may wait too
+		time.Sleep(100 * time.Millisecond)
+		os.Exit(1)
+	})
 	confined := confine.Start()
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "--version":
