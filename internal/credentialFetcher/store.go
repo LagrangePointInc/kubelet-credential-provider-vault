@@ -78,7 +78,7 @@ func (f *StoreCredentialFetcher) trade(ctx context.Context, clusterToken string)
 		o.Reason = outcome.IdentityUnreadable
 	case trade.HTTPError:
 		o.Reason = outcome.IdentityError
-		if isNo(r.Status) && !saysLater(r.OAuth) {
+		if isNo(r.Status) && !(r.Status == http.StatusBadRequest && saysLater(r.OAuth)) {
 			o.Reason = outcome.IdentityRefused
 			o.TokenAge = f.age(clusterToken)
 		}
@@ -100,8 +100,9 @@ func isNo(status int) bool {
 	return false
 }
 
-// saysLater reports whether an OAuth error speaks of the service, whatever
-// status it came with.
+// saysLater reports whether an OAuth error speaks of the service. It counts
+// with a 400 alone, the status OAuth gives its errors: a 401, 403 or 404 is a
+// no, whatever its text says.
 func saysLater(e trade.OAuthError) bool {
 	return e.Code() == "server_error" || e.Code() == "temporarily_unavailable"
 }
@@ -131,6 +132,7 @@ func (f *StoreCredentialFetcher) age(token string) time.Duration {
 // the first when it has no keys yet (it was just started), the second when it
 // has none for this token (they were changed). Any other words, and any words
 // it uses one day instead, are a refusal: tests/machine asks the real store.
+// They count with a 400 alone: a 401, 403 or 404 is a no, whatever it says.
 // The words are compared here and go nowhere.
 func cannotCheck(answer []byte) bool {
 	var a struct {
@@ -154,7 +156,7 @@ func (f *StoreCredentialFetcher) signIn(ctx context.Context, appToken string) (s
 	}
 	answer, reason, status := f.call(ctx, http.MethodPost, "auth/"+f.cfg.Store.SignInMount+"/login", "", body)
 	o := outcome.Outcome{Reason: reason, Step: outcome.SignIn, Status: status}
-	if reason == outcome.StoreRefused && cannotCheck(answer) {
+	if reason == outcome.StoreRefused && status == http.StatusBadRequest && cannotCheck(answer) {
 		o.Reason = outcome.StoreCannotCheck
 	}
 	if reason != outcome.LoginServed {
