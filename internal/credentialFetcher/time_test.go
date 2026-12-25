@@ -280,3 +280,17 @@ func TestLateRequest(t *testing.T) {
 		}
 	}
 }
+
+// An address that takes a request and says nothing costs five seconds, and one
+// that is lost two, before the next is asked.
+func TestOneCall(t *testing.T) {
+	t.Parallel()
+	for does, want := range map[string]time.Duration{silent: 5 * time.Second, lost: 2 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			took, o, _ := timed(t, 0, &slowKubelet{}, []string{does, no}, []string{late})
+			if took != want || o.Reason != outcome.IdentityRefused || o.Moved != 1 {
+				t.Errorf("%s: %s after %v, want a refusal after %v", does, o.Line(), took, want)
+			}
+		})
+	}
+}
