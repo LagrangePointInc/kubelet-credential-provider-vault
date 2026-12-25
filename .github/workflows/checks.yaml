@@ -1,0 +1,138 @@
+# The checks: on every pull request, on every push to main, and called by the release (release.yaml) for the tagged commit.
+# Every test with the race detector on both architectures, and a release's files built twice on one architecture and once on
+# the other, with the same bytes each time. The jobs may read the repository and nothing more, and publish nothing. The check
+# named "checks" is the one for the default branch to require.
+#
+# The one action is held by commit, Go by version and checksum. The test on a real Kubernetes machine is not here:
+# tests/machine/machine_test.py says what it needs, and is run by hand at each new Kubernetes version.
+name: checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+    outputs:
+      sums:
+        description: The checksums of the files that were built here
+        value: ${{ jobs.build.outputs.sums }}
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+  GO_SHA256_AMD64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+  GO_SHA256_ARM64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go toolchain (go.mod's, by checksum)
+        run: scripts/ci-go.sh
+      - name: Formatting
+        run: |
+          go version && uname -m
+          test "$(git ls-files '*.go' | wc -l)" -gt 0
+          bad="$(gofmt -l .)"
+          if [ -n "$bad" ]; then printf 'not formatted:\n%s\n' "$bad"; exit 1; fi
+      - name: Modules
+        run: |
+          go mod download
+          go mod verify
+          go mod tidy -diff
+      - name: The copied package is the one it says it is
+        run: scripts/trade-copy.sh same
+      - name: Vet
+        run: go vet ./...
+      - name: Tests, with the race detector
+        run: go test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: No test skipped
+        run: |
+          if grep -n -- '--- SKIP' "$RUNNER_TEMP/test.log"; then exit 1; fi
+      - name: The draft's logic, against a stand-in for GitHub
+        run: scripts/release-draft-test.sh
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go toolchain (go.mod's, by checksum)
+        run: scripts/ci-go.sh
+      - name: A release's files, twice, from two folders, the second time with settings that would change them
+        run: |
+          scripts/release-build.sh HEAD "$RUNNER_TEMP/one"
+          cp -r . "$RUNNER_TEMP/elsewhere"
+          mkdir -p "$RUNNER_TEMP/elsewhere/.git/info"
+          echo 'main.go export-ignore' > "$RUNNER_TEMP/elsewhere/.git/info/attributes"
+          (cd "$RUNNER_TEMP/elsewhere" && GOFLAGS=-ldflags=-X=main.x=y GOAMD64=v3 scripts/release-build.sh HEAD "$RUNNER_TEMP/two")
+          diff -r "$RUNNER_TEMP/one" "$RUNNER_TEMP/two"
+          echo "equal, byte for byte"
+      - name: The programs are static, each for its architecture
+        run: |
+          cd "$RUNNER_TEMP/one"
+          file -b kubelet-credential-provider-vault_linux_amd64 | tee /dev/stderr | grep 'x86-64' | grep -q 'statically linked'
+          file -b kubelet-credential-provider-vault_linux_arm64 | tee /dev/stderr | grep 'aarch64' | grep -q 'statically linked'
+          for f in kubelet-credential-provider-vault_linux_*; do test "$(readelf -lW "$f" | grep -c INTERP || true)" = 0; done
+          ./kubelet-credential-provider-vault_linux_amd64 --version
+      - name: The checksums, for the other jobs
+        id: sums
+        run: |
+          { echo "sums<<END"; cat "$RUNNER_TEMP/one/SHA256SUMS"; echo END; } >> "$GITHUB_OUTPUT"
+
+  rebuild:
+    needs: [build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      SUMS: ${{ needs.build.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go toolchain (go.mod's, by checksum)
+        run: scripts/ci-go.sh
+      - name: The same bytes when this architecture compiles them, and the ARM64 program starts
+        run: |
+          scripts/release-build.sh HEAD "$RUNNER_TEMP/built"
+          test "$(cat "$RUNNER_TEMP/built/SHA256SUMS")" = "$SUMS"
+          "$RUNNER_TEMP/built/kubelet-credential-provider-vault_linux_arm64" --version
+      - name: The reviewer's command says equal for this build, and names the file that is not
+        run: |
+          scripts/release-check.sh HEAD "$RUNNER_TEMP/built" | tee /dev/stderr | grep -qx 'ALL EQUAL'
+          printf x | dd of="$RUNNER_TEMP/built/kubelet-credential-provider-vault_linux_arm64" bs=1 seek=4096 conv=notrunc status=none
+          rc=0
+          scripts/release-check.sh HEAD "$RUNNER_TEMP/built" > "$RUNNER_TEMP/said" || rc=$?
+          test "$rc" = 1
+          grep -qx 'NOT EQUAL  kubelet-credential-provider-vault_linux_arm64' "$RUNNER_TEMP/said"
+
+  checks:
+    needs: [test, build, rebuild]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ needs.test.result }} ${{ needs.build.result }} ${{ needs.rebuild.result }}
+        run: test "$RESULTS" = "success success success"

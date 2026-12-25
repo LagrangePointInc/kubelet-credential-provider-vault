@@ -1,0 +1,117 @@
+# The release. A pushed tag vX.Y.Z starts it, and nothing else does. It checks the tag, runs every check on the tagged commit,
+# builds the program for both architectures once more, has GitHub sign a record of that build (artifact attestations), and
+# puts the files into a DRAFT release (scripts/release-draft.sh). It publishes nothing. A person looks at the draft, builds it
+# again (scripts/release-check.sh) and publishes it: README.md, "Releases".
+#
+# Permissions: contents read for the whole workflow. Contents, attestations and id-token at write in the draft job alone. No
+# stored secret: the only credential is the job's own GITHUB_TOKEN, and for signing the identity GitHub gives the job.
+#
+# After a failure: a fix is a new commit and a new version, and a tag is never moved. If the run stopped before the draft,
+# nothing was made but, at most, a build record of files that nobody has. If it stopped in the draft step, that step deleted
+# the draft it had made or printed the command that does.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+  GO_SHA256_AMD64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+  GO_SHA256_ARM64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      REF: ${{ github.ref }}
+      TAG: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Refuse while a package is copied from another repository
+        run: scripts/trade-copy.sh gone
+      - name: Refuse a tag that is not v and three numbers
+        run: |
+          case "$REF" in refs/tags/*) ;; *) echo "refused: not a tag"; exit 1 ;; esac
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+            echo "refused: the tag is not v and three numbers"; exit 1
+          fi
+      - name: Go toolchain (go.mod's, by checksum)
+        run: scripts/ci-go.sh
+      - name: Refuse a tag that is not v and the program's version
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/program" .
+          version="$("$RUNNER_TEMP/program" --version)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "refused: the tag $TAG is not v followed by the program's version $version"; exit 1
+          fi
+      - name: Refuse a tagged commit that is not on main
+        run: |
+          git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+          tagged="$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}")" || { echo "refused: no tag $TAG"; exit 1; }
+          if [ "$tagged" != "$SHA" ] || [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "refused: the tag, the checkout and the run disagree on the commit"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+            echo "refused: $SHA is not on main"; exit 1
+          fi
+
+  checks:
+    needs: [tag]
+    uses: ./.github/workflows/checks.yaml
+    permissions:
+      contents: read
+
+  draft:
+    needs: [tag, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      # The value is on its own line because some secret scanners read a
+      # name ending in "token" followed by a value as a credential.
+      id-token:
+        write
+    env:
+      TAG: ${{ github.ref_name }}
+      SUMS: ${{ needs.checks.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: The checkout is the tagged commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Go toolchain (go.mod's, by checksum)
+        run: scripts/ci-go.sh
+      - name: The release's files, the same as the checked ones
+        run: |
+          scripts/release-build.sh "$GITHUB_SHA" "$RUNNER_TEMP/built"
+          test "$(cat "$RUNNER_TEMP/built/SHA256SUMS")" = "$SUMS"
+      - name: Sign the build record
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/built/kubelet-credential-provider-vault_linux_*
+      - name: The draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: exec scripts/release-draft.sh "$RUNNER_TEMP/built"

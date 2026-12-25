@@ -9,5 +9,4 @@ import (
 type CommunicationInterface interface {
 	ReadRequest(ctx context.Context) (*credentialproviderV1.CredentialProviderRequest, error)
 	WriteResponse(ctx context.Context, response *credentialproviderV1.CredentialProviderResponse) error
-	LastResponse() *credentialproviderV1.CredentialProviderResponse // mainly for testing purposes
 }
