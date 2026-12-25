@@ -174,6 +174,7 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 	asked, tried := make(chan bool, 99), make(chan bool, 99)
 	var mu sync.Mutex
 	var servers []*http.Server
+	var ends []*queued
 	f := credentialFetcher.NewStoreCredentialFetcher(cfg, "test")
 	f.SetDial(func(ctx context.Context, _, address string) (net.Conn, error) {
 		tried <- true
@@ -181,13 +182,17 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		ours, theirs := net.Pipe()
+		here, there := net.Pipe()
+		ours, theirs := newQueued(here), newQueued(there)
+		mu.Lock()
+		ends = append(ends, ours, theirs)
+		mu.Unlock()
 		if does[address] == mute {
 			go func() { _, _ = io.Copy(io.Discard, theirs) }()
-			return newQueued(ours), nil
+			return ours, nil
 		}
 		l := oneConn{make(chan net.Conn, 1)}
-		l.c <- newQueued(theirs)
+		l.c <- theirs
 		close(l.c)
 		s := &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -225,14 +230,18 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 		go func() {
 			_ = s.Serve(tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}))
 		}()
-		return newQueued(ours), nil
+		return ours, nil
 	})
 	time.Sleep(before)
 	o = provider.NewKubeletCredentialProvider(k, f).Run(t.Context(), start)
 	took = time.Since(start)
+	time.Sleep(time.Second) // a call that was just cut off may still have opened a connection
 	mu.Lock()
 	for _, s := range servers {
 		_ = s.Close()
+	}
+	for _, c := range ends { // a server closed before it saw its connection leaves it open
+		_ = c.Close()
 	}
 	mu.Unlock()
 	time.Sleep(time.Minute) // for every goroutine to end
