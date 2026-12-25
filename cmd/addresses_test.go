@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 )
 
 const (
@@ -249,8 +251,9 @@ func TestEveryAddressIsChecked(t *testing.T) {
 	}
 }
 
-// An address that is switched off costs two seconds, not the five that an
-// answer may take.
+// An address that is switched off costs a connection's time and not a whole
+// call's. It takes two seconds; a machine too busy to do the rest in the other
+// two would fail this.
 func TestLostAddress(t *testing.T) {
 	t.Parallel()
 	for name, address := range map[string]func(*testing.T) string{"no connection": lost, "a connection and no word": mute} {
@@ -260,22 +263,25 @@ func TestLostAddress(t *testing.T) {
 			w.roads("identity", address(t), w.good("identity"))
 			r := w.run(imageName)
 			w.served(r, "1")
-			if r.took < 1800*time.Millisecond || r.took > 4500*time.Millisecond {
-				t.Errorf("it took %v, want about 2 seconds", r.took)
+			if r.took < budget.Connect || r.took >= budget.Call {
+				t.Errorf("it took %v, want %v and a little", r.took, budget.Connect)
 			}
 		})
 	}
 }
 
-// The end of the sign-in decides nothing: all addresses together have the five
-// seconds of one, and the app has its login.
+// The end of the sign-in decides nothing: the kubelet's answer is there before
+// it, and all addresses together have the time of one.
 func TestSilentEnd(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	w.onEnd = silent
 	w.roads("store", w.good("store"), w.another("store", "store 2", nil), w.another("store", "store 3", nil))
 	r := w.run(imageName)
-	if r.code != 0 || r.field("outcome") != "served" || r.field("sign_in_ended") != "false" || r.took > 8*time.Second {
+	if r.code != 0 || r.field("outcome") != "served" || r.field("sign_in_ended") != "false" || r.took > 2*budget.Call {
 		t.Errorf("code %d, %q after %v", r.code, r.line(), r.took)
+	}
+	if r.answered == 0 || r.took-r.answered < budget.Call/2 {
+		t.Errorf("the answer came after %v of %v: it waited for the end of the sign-in", r.answered, r.took)
 	}
 }

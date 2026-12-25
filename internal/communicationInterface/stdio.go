@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
-type StdIOCommunicationInterface struct{}
+type StdIOCommunicationInterface struct{ answered atomic.Bool }
 
-func NewStdIOCommunicationInterface() CommunicationInterface {
+func NewStdIOCommunicationInterface() *StdIOCommunicationInterface {
 	return &StdIOCommunicationInterface{}
 }
 
@@ -81,10 +82,34 @@ func (p *StdIOCommunicationInterface) WriteResponse(ctx context.Context, respons
 		return fmt.Errorf("failed to marshal response: %w", err)
 	}
 
-	// write to stdout
-	if _, err := fmt.Println(string(data)); err != nil {
-		return fmt.Errorf("failed to write to stdout: %w", err)
+	// write to stdout, which waits for ever when nobody reads it
+	done := make(chan error, 1)
+	go func() {
+		_, err := os.Stdout.Write(append(data, '\n'))
+		if err == nil {
+			p.answered.Store(true)
+		}
+		done <- err
+	}()
+
+	// handle context cancellation
+	select {
+	case <-ctx.Done():
+		if p.Answered() {
+			return nil
+		}
+		return ctx.Err()
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("failed to write to stdout: %w", err)
+		}
 	}
 
 	return nil
 }
+
+// Answered reports whether the whole answer is on standard output. It alone
+// decides the program's exit status. The kubelet drops a failed program's
+// answer, so one that was delivered must not fail whatever comes after it; and
+// a part of one must not succeed.
+func (p *StdIOCommunicationInterface) Answered() bool { return p.answered.Load() }

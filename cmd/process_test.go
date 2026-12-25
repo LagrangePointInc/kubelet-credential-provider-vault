@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 )
 
 // One download: the four calls, the one entry, and nothing kept.
@@ -196,7 +198,7 @@ func TestDownIsNotRefused(t *testing.T) {
 			if r.field("outcome") != c.reason {
 				t.Errorf("the line says %q, want %s", r.line(), c.reason)
 			}
-			if r.took > 15*time.Second {
+			if r.took > budget.Decide {
 				t.Errorf("it took %v: at most three calls can be without an answer", r.took)
 			}
 			if c.down {

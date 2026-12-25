@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/communicationInterface"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/config"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/confine"
@@ -19,21 +20,24 @@ import (
 
 const version = "0.1.0"
 
-// limit ends the program whatever it waits for: a second less than the 30 that
-// it promises, for the system to start it and to clear it away.
-const limit = 29 * time.Second
-
 // Execute runs the program and returns its exit code: 0 when the kubelet got
-// an answer, 1 when it got none, 2 for a command line that is none.
+// the whole answer, 1 when it did not, 2 for a command line that is none.
 //
 //	kubelet-credential-provider-vault --config /absolute/path.json
 //	kubelet-credential-provider-vault --version
 func Execute() int {
-	start := time.Now() // before anything else: the program's time is counted from here
-	time.AfterFunc(limit, func() {
-		go fmt.Fprintln(os.Stderr, outcome.Outcome{Reason: outcome.OutOfTime, Took: limit}.Line()) // may wait too
-		time.Sleep(100 * time.Millisecond)
-		os.Exit(1)
+	start := time.Now() // before anything else: package budget counts from here
+	kubelet := communicationInterface.NewStdIOCommunicationInterface()
+	exitCode := func() int {
+		if kubelet.Answered() {
+			return 0
+		}
+		return 1
+	}
+	time.AfterFunc(budget.Exit, func() {
+		go fmt.Fprintln(os.Stderr, outcome.Outcome{Reason: outcome.OutOfTime, Took: budget.Exit}.Line()) // may wait too
+		time.Sleep(budget.LastWord)
+		os.Exit(exitCode())
 	})
 	confined := confine.Start()
 	switch {
@@ -44,24 +48,23 @@ func Execute() int {
 		fmt.Fprintln(os.Stderr, "usage: "+outcome.Name+" --config /absolute/path.json | --version")
 		return 2
 	}
+	// A kubelet that went away is an answer unsent. Go would end the program at
+	// once instead, with the sign-in left open.
+	signal.Ignore(syscall.SIGPIPE)
 	logSocket := ""
-	o := run(start, confined, os.Args[2], &logSocket)
+	o := run(start, confined, os.Args[2], kubelet, &logSocket)
 	o.Took = time.Since(start)
-	logged := logSocket != "" && o.Log(logSocket)
-	failed := o.Reason.Kind() == outcome.Refused
+	logged := logSocket != "" && o.Log(logSocket, budget.Within(start, budget.Log, budget.Line))
 	// The kubelet writes a failed run's standard error into its own log and
 	// drops a good run's. So the reason is there too when the run failed, and
 	// when the machine's log did not take the line.
-	if failed || !logged {
+	if !kubelet.Answered() || !logged {
 		fmt.Fprintln(os.Stderr, o.Line())
 	}
-	if failed {
-		return 1
-	}
-	return 0
+	return exitCode()
 }
 
-func run(start time.Time, confined bool, configFile string, logSocket *string) (o outcome.Outcome) {
+func run(start time.Time, confined bool, configFile string, kubelet communicationInterface.CommunicationInterface, logSocket *string) (o outcome.Outcome) {
 	defer func() {
 		if recover() != nil { // what was recovered may hold anything, and is dropped
 			o = outcome.Outcome{Reason: outcome.InternalError}
@@ -78,7 +81,7 @@ func run(start time.Time, confined bool, configFile string, logSocket *string) (
 	}
 	*logSocket = cfg.LogSocket
 	return provider.NewKubeletCredentialProvider(
-		communicationInterface.NewStdIOCommunicationInterface(),
+		kubelet,
 		credentialFetcher.NewStoreCredentialFetcher(cfg, outcome.Name+"/"+version),
 	).Run(ctx, start)
 }

@@ -356,6 +356,21 @@ type result struct {
 	stdout, stderr string
 	logged         []string // the lines in the machine's log, without their heads
 	took           time.Duration
+	answered       time.Duration // when the first of the answer came; 0 when none did
+}
+
+// stamped is a kubelet's end of standard output, with the time of the first byte.
+type stamped struct {
+	got   []byte
+	first time.Time
+}
+
+func (s *stamped) Write(b []byte) (int, error) {
+	if s.first.IsZero() {
+		s.first = time.Now()
+	}
+	s.got = append(s.got, b...)
+	return len(b), nil
 }
 
 // line is the run's line: the log's, or standard error's when the log has none.
@@ -413,11 +428,15 @@ func (w *world) runWith(stdin string, env []string, args ...string) result {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, binary, args...)
-	var stdout, stderr bytes.Buffer
+	var stdout stamped
+	var stderr bytes.Buffer
 	c.Stdin, c.Stdout, c.Stderr, c.Dir, c.Env = strings.NewReader(stdin), &stdout, &stderr, cwd, append([]string{}, env...)
 	start := time.Now()
 	err := c.Run()
-	r := result{took: time.Since(start), stdout: stdout.String(), stderr: stderr.String()}
+	r := result{took: time.Since(start), stdout: string(stdout.got), stderr: stderr.String()}
+	if !stdout.first.IsZero() {
+		r.answered = stdout.first.Sub(start)
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		r.code = exit.ExitCode()

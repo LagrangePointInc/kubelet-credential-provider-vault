@@ -3,8 +3,8 @@ package cmd_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,12 +12,14 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 )
 
-// These tests hold the promised 30 seconds on the built program and a real
-// clock, from the moment it is started to the moment it is gone, which is when
-// the kubelet reads the answer.
-const promised = 30 * time.Second
+// These tests run the built program on a real clock, from the moment it is
+// started to the moment it is gone, which is when the kubelet reads the answer.
+// Each bound is one of package budget's limits, so a busy machine has at least
+// the reserve that the table keeps there: a second or two.
 
 // pipe makes a named pipe: whoever opens it waits for the other side.
 func (w *world) pipe(name string) string {
@@ -59,7 +61,7 @@ func (w *world) fullLog() string {
 
 // Every wait at its longest at once: the settings come late, every address
 // takes its request and says nothing, and the log takes no line. The kubelet
-// has its answer all the same.
+// has its answer by the limit for it, and the program is gone in time.
 func TestTimeInAll(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -73,7 +75,7 @@ func TestTimeInAll(t *testing.T) {
 	}
 	late := w.pipe("late.json")
 	go func() {
-		time.Sleep(4 * time.Second)
+		time.Sleep(budget.Begin - 2*time.Second)
 		if f, err := os.OpenFile(late, os.O_WRONLY, 0); err == nil {
 			_, _ = f.Write(settings)
 			_ = f.Close()
@@ -86,53 +88,154 @@ func TestTimeInAll(t *testing.T) {
 	if e, ok := r.entries(t)[registry]; !ok || e.Username != "" {
 		t.Error("not one entry without a login")
 	}
-	if r.took < 26*time.Second || r.took > promised {
-		t.Errorf("it took %v, want about 28 seconds and never more than %v", r.took, promised)
+	if r.answered < budget.Decide || r.answered > budget.Answer {
+		t.Errorf("the answer came after %v, want between %v and %v", r.answered, budget.Decide, budget.Answer)
 	}
-	t.Logf("it took %v", r.took)
+	if r.took > budget.Promise {
+		t.Errorf("it took %v, want no more than %v", r.took, budget.Promise)
+	}
+	t.Logf("the answer came after %v, the end after %v", r.answered, r.took)
 }
 
-// What waits for ever outside the calls ends the program too, with a failure.
-func TestStuck(t *testing.T) {
+// A log that takes no line costs its second and not the answer.
+func TestFullLog(t *testing.T) {
 	t.Parallel()
-	fullPipe := func(t *testing.T) *os.File {
-		r, f, err := os.Pipe()
-		if err != nil {
+	w := newWorld(t)
+	w.settings["log_socket"] = w.fullLog()
+	r := w.run(imageName)
+	if r.code != 0 || r.field("outcome") != "served" || r.entries(t)[registry].Password != w.password {
+		t.Fatalf("code %d, %q", r.code, r.line())
+	}
+	// Two phases come after the answer. Neither waits for anything else here.
+	if after := r.took - r.answered; r.answered == 0 || after < budget.Line/2 || after > budget.Line+2*time.Second {
+		t.Errorf("it ended %v after the answer, want about %v", after, budget.Line)
+	}
+}
+
+// fullPipe is a pipe that nobody reads yet, with room for so many bytes more.
+func fullPipe(t *testing.T, room int) (read, write *os.File) {
+	t.Helper()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = read.Close(), write.Close() })
+	const page = 4096
+	if n, _, errno := syscall.Syscall(syscall.SYS_FCNTL, write.Fd(), syscall.F_SETPIPE_SZ, page); errno != 0 || n != page {
+		t.Fatalf("a pipe of %d bytes: %v", n, errno)
+	}
+	if room < page { // whole pages alone: a full one takes nothing more
+		if _, err := write.Write(make([]byte, page)); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _, _ = r.Close(), f.Close() })
-		for err == nil {
-			_ = f.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-			_, err = f.Write(make([]byte, 1))
-		}
-		return f
 	}
-	for name, set := range map[string]func(*testing.T, *world, *exec.Cmd){
-		"settings that never come": func(_ *testing.T, w *world, c *exec.Cmd) { c.Args[2] = w.pipe("never.json") },
-		"an answer nobody reads":   func(t *testing.T, _ *world, c *exec.Cmd) { c.Stdout = fullPipe(t) },
-		"a failure nobody reads": func(t *testing.T, w *world, c *exec.Cmd) {
-			c.Args[2], c.Stderr = "/nonexistent/settings.json", fullPipe(t)
-		},
+	return read, write
+}
+
+// What waits for ever outside the calls does not keep the program, and the
+// kubelet is told the truth about its answer: a success when it has the whole
+// of it, whatever still waits, and a failure when it has none or a part.
+func TestStuck(t *testing.T) {
+	t.Parallel()
+	const none, part, whole = "none", "part", "whole"
+	for name, c := range map[string]struct {
+		set     func(*testing.T, *world, *exec.Cmd)
+		answer  string
+		outcome string        // of its line in the machine's log, or else on standard error
+		after   time.Duration // it cannot be over before
+	}{
+		"settings that never come": {func(_ *testing.T, w *world, c *exec.Cmd) { c.Args[2] = w.pipe("never.json") }, none, "out_of_time", budget.Exit},
+		"a failure nobody reads": {func(t *testing.T, _ *world, c *exec.Cmd) {
+			c.Args[2] = "/nonexistent/settings.json"
+			_, c.Stderr = fullPipe(t, 0)
+		}, none, "", budget.Exit},
+		"an answer nobody reads": {func(t *testing.T, _ *world, c *exec.Cmd) { _, c.Stdout = fullPipe(t, 0) }, none, "answer_unsent", budget.Answer},
+		"an answer read in part": {func(t *testing.T, w *world, c *exec.Cmd) {
+			w.document = strings.Replace(w.document, w.password, w.password+strings.Repeat("x", 9000), 1)
+			_, c.Stdout = fullPipe(t, 4096)
+		}, part, "answer_unsent", budget.Answer},
+		"a kubelet that went away": {func(t *testing.T, _ *world, c *exec.Cmd) {
+			r, w := fullPipe(t, 0)
+			_ = r.Close()
+			c.Stdout = w
+		}, none, "answer_unsent", 0},
+		"a good answer, then a full log and an error nobody reads": {func(t *testing.T, w *world, c *exec.Cmd) {
+			w.settings["log_socket"] = w.fullLog()
+			c.Args[2] = w.settingsFile()
+			_, c.Stderr = fullPipe(t, 0)
+		}, whole, "", budget.Exit},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			w := newWorld(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
-			c := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
-			var stderr bytes.Buffer
-			c.Stdin, c.Stderr, c.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stderr, []string{}
-			set(t, w, c)
+			cmd := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
+			var stdout, stderr bytes.Buffer
+			cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, &stderr, []string{}
+			c.set(t, w, cmd)
 			start := time.Now()
-			err := c.Run()
+			_ = cmd.Run()
 			took := time.Since(start)
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 1 || took > promised {
-				t.Errorf("%v after %v, want a failure of its own within %v", err, took, promised)
+			code := 1
+			if c.answer == whole {
+				code = 0
 			}
-			if c.Stderr == &stderr && !strings.HasPrefix(stderr.String(), "outcome=out_of_time ") {
-				t.Errorf("standard error %q", stderr.String())
+			if got := cmd.ProcessState.ExitCode(); got != code || took < c.after || took > budget.Promise {
+				t.Errorf("code %d after %v, want %d after %v at least and within %v", got, took, code, c.after, budget.Promise)
+			}
+			line := stderr.String()
+			buf := make([]byte, 65536)
+			_ = w.log.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			if n, err := w.log.Read(buf); err == nil {
+				_, line, _ = strings.Cut(string(buf[:n]), "]: ")
+			}
+			if c.outcome != "" && !strings.HasPrefix(line, "outcome="+c.outcome+" ") {
+				t.Errorf("the line is %q, want %s", line, c.outcome)
+			}
+			if ended := strings.Contains(line, " sign_in_ended=true "); ended != (c.outcome == "answer_unsent") {
+				t.Errorf("the line is %q: whatever becomes of the answer, the sign-in is ended", line)
+			}
+			if c.answer == whole && (result{stdout: stdout.String()}).entries(t)[registry].Password != w.password {
+				t.Error("not the whole answer")
 			}
 		})
+	}
+}
+
+// A signal ends the calls and not the answer: nobody refused. Several runs, as
+// a program that let the two race would pass one.
+func TestSignal(t *testing.T) {
+	t.Parallel()
+	for range 8 {
+		signaled(t)
+	}
+}
+
+func signaled(t *testing.T) {
+	t.Helper()
+	w := newWorld(t)
+	asked := make(chan bool, 1)
+	w.onTrade = func(rw http.ResponseWriter, r *http.Request) {
+		asked <- true
+		silent(rw, r)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
+	var stdout bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, []string{}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	<-asked
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := (result{stdout: stdout.String()}).entries(t)[registry]; !ok || e.Username != "" {
+		t.Error("not one entry without a login")
 	}
 }

@@ -6,20 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/communicationInterface"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/credentialFetcher"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/outcome"
 	metaV1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
-)
-
-// Both are counted from the program's start; README.md, "Time", has them all.
-const (
-	// requestBy leaves the calls that decide 15 seconds at least. With less, a
-	// service that would say no could be reported as down.
-	requestBy = 7 * time.Second
-	// servicesUntil is when the last call is cut off.
-	servicesUntil = 27 * time.Second
 )
 
 // KubeletCredentialProvider answers one request of the kubelet.
@@ -36,9 +28,9 @@ func NewKubeletCredentialProvider(communicationInterface communicationInterface.
 	}
 }
 
-// Run reads the request, fetches the login and writes the answer. When the
-// outcome's kind is outcome.Refused it writes none: the caller must exit with
-// a failure, or the kubelet takes silence for an answer.
+// Run reads the request, fetches the login, writes the answer and then ends the
+// sign-in. When the outcome's kind is outcome.Refused there is no whole answer,
+// and the caller must exit with a failure.
 //
 // When a service was down and nobody refused, the answer is an entry without a
 // login. The kubelet asks before every start of a container, not only before a
@@ -47,27 +39,40 @@ func NewKubeletCredentialProvider(communicationInterface communicationInterface.
 // whose image is on the machine. The empty entry opens nothing: a registry
 // treats it as no login.
 //
-// start is when the program started.
+// start is when the program started: package budget counts from there.
 func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) outcome.Outcome {
-	ctx, cancel := context.WithDeadline(ctx, start.Add(servicesUntil))
+	reading, cancel := context.WithDeadline(ctx, start.Add(budget.Begin))
 	defer cancel()
-	inTime, cancel := context.WithDeadline(ctx, start.Add(requestBy))
-	defer cancel()
-	request, err := k.communicationInterface.ReadRequest(inTime)
-	if err != nil || inTime.Err() != nil || request.ServiceAccountToken == "" {
+	request, err := k.communicationInterface.ReadRequest(reading)
+	if err != nil || request.ServiceAccountToken == "" {
 		return outcome.Outcome{Reason: outcome.RequestRefused}
 	}
 	registry, repository, ok := splitImage(request.Image)
 	if !ok {
 		return outcome.Outcome{Reason: outcome.RequestRefused}
 	}
-	authConfig, o := k.credentialFetcher.Fetch(ctx, request.ServiceAccountToken, registry, repository)
-	switch o.Reason.Kind() {
-	case outcome.Refused:
-		return o
-	case outcome.Down:
+	deciding, cancel := context.WithDeadline(ctx, start.Add(budget.Decide))
+	defer cancel()
+	authConfig, o, end := k.credentialFetcher.Fetch(deciding, request.ServiceAccountToken, registry, repository)
+	if o.Reason.Kind() == outcome.Down {
 		authConfig = &credentialproviderV1.AuthConfig{}
 	}
+	if o.Reason.Kind() != outcome.Refused && !k.answer(ctx, start, registry, authConfig) {
+		o.Reason = outcome.AnswerUnsent
+	}
+	if end != nil {
+		ending, cancel := context.WithDeadline(ctx, start.Add(budget.End))
+		defer cancel()
+		end(ending, &o)
+	}
+	return o
+}
+
+// answer hands the kubelet the entry for one registry, and reports whether it
+// took all of it. A signal that stops the calls does not stop the answer.
+func (k *KubeletCredentialProvider) answer(ctx context.Context, start time.Time, registry string, authConfig *credentialproviderV1.AuthConfig) bool {
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), start.Add(budget.Answer))
+	defer cancel()
 	response := &credentialproviderV1.CredentialProviderResponse{
 		CacheKeyType:  credentialproviderV1.ImagePluginCacheKeyType,
 		CacheDuration: &metaV1.Duration{Duration: 0 * time.Second},
@@ -75,10 +80,7 @@ func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) ou
 	}
 	response.APIVersion = credentialproviderV1.SchemeGroupVersion.String()
 	response.Kind = "CredentialProviderResponse"
-	if k.communicationInterface.WriteResponse(ctx, response) != nil {
-		o.Reason = outcome.AnswerUnsent
-	}
-	return o
+	return k.communicationInterface.WriteResponse(ctx, response) == nil
 }
 
 var registryName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$`)

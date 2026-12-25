@@ -15,8 +15,9 @@ This is a fork of
    assertion, RFC 7523; Keycloak takes Kubernetes tokens so) for a token of **the app's own sign-in**.
 3. It signs in at the store with it, on a JWT mount. The store's answer names one login: the sign-in's metadata `vault` and
    `name`, which the mount's role takes from the token's claims.
-4. It reads that one login, `<logins mount>/data/<vault>/<name>`, and ends the sign-in, whether or not the read worked.
+4. It reads that one login, `<logins mount>/data/<vault>/<name>`.
 5. It hands the kubelet the entry for this image's registry, to be used once. Nothing else in the login document is handed over.
+6. It ends the sign-in, whether or not the read worked, and writes its line to the log. Neither can undo the answer.
 
 What an app may read is for the store's policy to say, not for the program: give the role one templated path.
 
@@ -43,7 +44,7 @@ outside a list is refused.
 - **A refusal is final.** It is never asked again at another address, and an address that was down before does not soften it.
 - After the sign-in, the store is asked first where it answered.
 
-An address that is switched off costs 2 seconds, and a call to one address has 5.
+An address that is switched off costs 2 seconds, and a call to one address has 4.
 
 ## Time
 
@@ -52,10 +53,16 @@ has ended. Counted from the start:
 
 | Second | What |
 |---|---|
-| 7 | the settings and the request must be there, or the run fails before anybody is asked: the calls that decide have 15 seconds at least |
-| 22 | the three calls that decide are cut off, as "nobody refused" |
-| 27 | ending the sign-in is cut off |
-| 29 | the program ends whatever it still waits for (a file, the answer's or the log's reader), as a failure: `out_of_time` |
+| 5 | the settings and the request are there and the first call begins, or the run fails and nobody is asked |
+| 18 | the three calls that decide are cut off, as "nobody refused". They have 13 seconds at least: three calls of 4, and one to spare |
+| 20 | the kubelet has taken the whole answer, or the run fails |
+| 25 | ending the sign-in is cut off; it has 4 seconds at most |
+| 27 | the log has taken the line, or does not get it; it has 1 second at most |
+| 28 | the program ends whatever it still waits for (a file, or a reader of its standard error): `out_of_time` |
+| 30 | it is gone. The 2 seconds are for the system, to start it and to clear it away |
+
+**It exits with 0 when the kubelet has the whole answer, and only then**, whatever comes after: the kubelet drops the answer of a program
+that failed. All limits are in [internal/budget](internal/budget/budget.go).
 
 On a machine too busy to run the program at all, no program can promise that.
 
