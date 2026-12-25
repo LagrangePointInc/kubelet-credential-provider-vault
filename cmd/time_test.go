@@ -19,7 +19,9 @@ import (
 // These tests run the built program on a real clock, from the moment it is
 // started to the moment it is gone, which is when the kubelet reads the answer.
 // Each bound is one of package budget's limits, so a busy machine has at least
-// the reserve that the table keeps there: a second or two.
+// the reserve that the table keeps there: a second or two. The program is given
+// an environment, as by the kubelet, and so starts twice (package confine).
+var kubeletEnv = []string{"PATH=/usr/bin:/bin"}
 
 // pipe makes a named pipe: whoever opens it waits for the other side.
 func (w *world) pipe(name string) string {
@@ -81,7 +83,7 @@ func TestTimeInAll(t *testing.T) {
 			_ = f.Close()
 		}
 	}()
-	r := w.runWith(requestFor(imageName, w.clusterToken), nil, "--config", late)
+	r := w.runWith(requestFor(imageName, w.clusterToken), kubeletEnv, "--config", late)
 	if r.code != 0 || r.field("outcome") != "store_unreachable" || r.field("sign_in_ended") != "false" {
 		t.Fatalf("code %d, %q after %v", r.code, r.line(), r.took)
 	}
@@ -172,7 +174,7 @@ func TestStuck(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
 			var stdout, stderr bytes.Buffer
-			cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, &stderr, []string{}
+			cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, &stderr, kubeletEnv
 			c.set(t, w, cmd)
 			start := time.Now()
 			_ = cmd.Run()
@@ -224,7 +226,7 @@ func signaled(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
 	var stdout bytes.Buffer
-	cmd.Stdin, cmd.Stdout, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, []string{}
+	cmd.Stdin, cmd.Stdout, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), &stdout, kubeletEnv
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

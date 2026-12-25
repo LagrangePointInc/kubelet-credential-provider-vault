@@ -29,8 +29,8 @@ func NewKubeletCredentialProvider(communicationInterface communicationInterface.
 }
 
 // Run reads the request, fetches the login, writes the answer and then ends the
-// sign-in. When the outcome's kind is outcome.Refused there is no whole answer,
-// and the caller must exit with a failure.
+// sign-in. When the outcome's kind is outcome.Refused the kubelet was given no
+// whole answer by the limit for it.
 //
 // When a service was down and nobody refused, the answer is an entry without a
 // login. The kubelet asks before every start of a container, not only before a
