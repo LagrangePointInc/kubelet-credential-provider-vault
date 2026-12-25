@@ -29,16 +29,13 @@
 
 <!-- Please fill out the following checklist to help us review your changes -->
 
-- [ ] I have followed the [Contribution Guidelines](https://github.com/simonostendorf/kubelet-credential-provider-vault/blob/main/CONTRIBUTING.md)
 - [ ] I have checked that my changes do not contain any sensitive data
 - [ ] I have checked that the pull request is not a duplicate
 - [ ] I have linked the related issue (if applicable)
 - [ ] I have reviewed and verified my changes
 - [ ] I have tested the application with `make test` (will be done by the CI too)
-- [ ] I have tested the application with `make e2e` (will be done by the CI too)
+- [ ] I have run `tests/machine/machine_test.py`, if the change touches what the kubelet or a service sees
 - [ ] I have added necessary documentation (if appropriate)
 - [ ] I have added comments to my code (if appropriate)
-- [ ] I have checked the linting of my code with `make lint` (will be done by the CI too)
-- [ ] I have checked the security of my code with `make lint-security` (will be done by the CI too)
 
 <!-- Thank you for contributing! -->

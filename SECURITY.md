@@ -1,15 +1,7 @@
 # Security Policy
 
-## Supported Versions
+The latest release is supported.
 
-The following versions from the application are currently supported with security updates and are actively maintained:
-
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
-
-## Reporting a Vulnerability
-
-If you discover a security vulnerability please report it using the [GitHub security vulnerability reporting](https://github.com/simonostendorf/kubelet-credential-provider-vault/security/advisories/new).
-
-Please **do not** report security vulnerabilities through public GitHub issues.
+If you discover a security vulnerability, please report it through this repository's "Security" tab, "Report a vulnerability",
+and **not** in a public issue. A fault in the original project's code belongs to
+[its own policy](https://github.com/simonostendorf/kubelet-credential-provider-vault/security/policy).
