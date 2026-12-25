@@ -19,7 +19,12 @@ import (
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/outcome"
 )
 
-const maxFile = 1 << 20
+const (
+	maxFile = 1 << 20
+	// maxAddresses for each service: with more, the last could not be reached
+	// in the time there is.
+	maxAddresses = 3
+)
 
 // Configuration is the settings file, checked.
 type Configuration struct {
@@ -31,15 +36,15 @@ type Configuration struct {
 
 // IdentityConfiguration is the service that trades the app's cluster token.
 type IdentityConfiguration struct {
-	ConnectTo     string // the one address connected to
-	TokenEndpoint string // the URL asked for, whose host the certificate must name
+	ConnectTo     []string // the addresses connected to, in the order to try them
+	TokenEndpoint string   // the URL asked for, whose host every address's certificate must name
 }
 
 // StoreConfiguration is the store that holds the registry logins.
 type StoreConfiguration struct {
-	ConnectTo   string // the one address connected to
-	URL         string // https and the host that the certificate must name, without a path
-	Namespace   string // sent with every request
+	ConnectTo   []string // the addresses connected to, in the order to try them
+	URL         string   // https and the host that every address's certificate must name, without a path
+	Namespace   string   // sent with every request
 	SignInMount string
 	SignInRole  string
 	LoginsMount string // a key-value mount, version 2
@@ -66,13 +71,13 @@ func New(path string) (*Configuration, outcome.Setting) {
 	bad := object(raw, map[string]part{
 		"identity": {outcome.Identity, func(raw json.RawMessage) outcome.Setting {
 			return object(raw, map[string]part{
-				"connect_to":     text(outcome.IdentityConnectTo, &cfg.Identity.ConnectTo, isAddress),
+				"connect_to":     addresses(outcome.IdentityConnectTo, &cfg.Identity.ConnectTo),
 				"token_endpoint": text(outcome.IdentityEndpoint, &cfg.Identity.TokenEndpoint, isEndpoint),
 			})
 		}},
 		"store": {outcome.Store, func(raw json.RawMessage) outcome.Setting {
 			return object(raw, map[string]part{
-				"connect_to":    text(outcome.StoreConnectTo, &cfg.Store.ConnectTo, isAddress),
+				"connect_to":    addresses(outcome.StoreConnectTo, &cfg.Store.ConnectTo),
 				"url":           text(outcome.StoreURL, &cfg.Store.URL, isBase),
 				"namespace":     text(outcome.StoreNamespace, &cfg.Store.Namespace, placeName.MatchString),
 				"sign_in_mount": text(outcome.StoreSignInMount, &cfg.Store.SignInMount, placeName.MatchString),
@@ -162,11 +167,31 @@ func text(name outcome.Setting, to *string, good func(string) bool) part {
 	}}
 }
 
-// isAddress takes an IP address and a port: a name would have to be looked up
+// addresses takes a list of one to maxAddresses addresses, each of them once.
+// There is one form only: a single address stands in a list too.
+func addresses(name outcome.Setting, to *[]string) part {
+	return part{name, func(raw json.RawMessage) outcome.Setting {
+		if json.Unmarshal(raw, to) != nil || len(*to) == 0 || len(*to) > maxAddresses {
+			return name
+		}
+		seen := map[netip.AddrPort]bool{}
+		for _, s := range *to {
+			a, ok := address(s)
+			if !ok || seen[a] {
+				return name
+			}
+			seen[a] = true
+		}
+		return outcome.Setting{}
+	}}
+}
+
+// address takes an IP address and a port: a name would have to be looked up
 // at a third place.
-func isAddress(s string) bool {
+func address(s string) (netip.AddrPort, bool) {
 	a, err := netip.ParseAddrPort(s)
-	return err == nil && a.Port() != 0 && !a.Addr().IsUnspecified() && !a.Addr().IsMulticast()
+	a = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
+	return a, err == nil && a.Port() != 0 && !a.Addr().IsUnspecified() && !a.Addr().IsMulticast()
 }
 
 func isURL(s string) (*url.URL, bool) {

@@ -132,6 +132,7 @@ type Outcome struct {
 	TokenAge time.Duration // the cluster token's age when the identity service refused it; 0 when not known
 	SignedIn bool          // the store signed the program in
 	Ended    bool          // and that sign-in was ended
+	Moved    int           // how many times the program went on to a service's next address
 	Took     time.Duration
 }
 
@@ -153,6 +154,9 @@ func (o Outcome) Line() string {
 	}
 	if o.SignedIn {
 		b = strconv.AppendBool(append(b, " sign_in_ended="...), o.Ended)
+	}
+	if o.Moved > 0 {
+		b = strconv.AppendInt(append(b, " moved="...), int64(o.Moved), 10)
 	}
 	b = strconv.AppendInt(append(b, " ms="...), o.Took.Milliseconds(), 10)
 	return string(b)

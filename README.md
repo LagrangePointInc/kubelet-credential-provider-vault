@@ -25,13 +25,26 @@ What an app may read is for the store's policy to say, not for the program: give
 The kubelet runs the program before every start of a container, not only before a download. It lets an account use an image
 that the account fetched before only if the program answers. So the program tells two cases apart:
 
-- **Nobody refused** (no answer within 5 seconds, a certificate that does not check, a sealed or broken store, an answer that
-  cannot be read): it answers with an entry **without a login**. An app whose image is on the machine starts; any other waits,
-  and the kubelet tries again.
+- **Nobody refused** (every address of the service gave no answer in time, a certificate that does not check, a sealed or broken
+  store, or an answer that cannot be read): it answers with an entry **without a login**. An app whose image is on the machine
+  starts; any other waits, and the kubelet tries again.
 - **Somebody refused** (the token endpoint or the store said no, no login is named, it is not there, or it is for another
   registry): it fails. An app whose right was taken away does not start, even if the image is on the machine.
 
 Whoever can take away a right and silence the store at once is not stopped from starting an image that is already there.
+
+## More than one address
+
+Each service may have up to three addresses. **All must lead to the same service**, under one name and one certificate authority:
+they are ways to it, such as two proxies, and not services of their own. A list is needed for a single address too; an address
+outside a list is refused.
+
+- The first is always tried first. The next is tried after anything that says "nobody refused", as above.
+- **A refusal is final.** It is never asked again at another address, and an address that was down before does not soften it.
+- After the sign-in, the store is asked first where it answered.
+
+An address that is switched off costs 2 seconds. A call to one address has 5 seconds, the three calls that decide have 25
+together, and ending the sign-in has 5, so the kubelet, which waits a minute, has its answer within 30.
 
 ## The log
 
@@ -42,7 +55,8 @@ One line for each run, to the machine's own log (journald or syslog, through the
 
 `outcome` is one of a fixed list ([internal/outcome](internal/outcome/outcome.go)). The line holds fixed words and numbers and
 nothing else: no name, no address, no text from an answer. When a run fails, the same line is on standard error, which the
-kubelet writes into its own log. `token_age_s` is there when the token endpoint refused: the kubelet keeps a service
+kubelet writes into its own log. `moved` is there when an address was down, and says how many times the program went on to the
+next one. `token_age_s` is there when the token endpoint refused: the kubelet keeps a service
 account's token for up to 80% of its hour, and an endpoint that limits a token's age refuses an older one. Set that limit to
 no less than an hour, or an app that crashes in between waits for the kubelet's next token.
 
@@ -54,9 +68,9 @@ setting, no file in the current folder.
 
 | Setting | What it is |
 |---|---|
-| `identity.connect_to` | the token endpoint's address and port. An IP address: no name is looked up |
-| `identity.token_endpoint` | its URL. The certificate must be for this host |
-| `store.connect_to` | the store's address and port |
+| `identity.connect_to` | the token endpoint's addresses with their ports, one to three in a list, in the order to try them. IP addresses: no name is looked up |
+| `identity.token_endpoint` | its URL. The certificate must be for this host, whichever address shows it |
+| `store.connect_to` | the store's addresses, the same way |
 | `store.url` | `https://` and the store's name, which the certificate must be for |
 | `store.namespace` | the namespace sent with every request |
 | `store.sign_in_mount`, `store.sign_in_role` | the JWT mount and the role to sign in with |

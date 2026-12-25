@@ -11,7 +11,7 @@ version, with that version's kube-apiserver and kubelet. It takes about ten minu
 
 Real here: the program, the kubelet, the API server, containerd, Keycloak, OpenBao. Every credential is drawn when it starts and
 every service is its own; it stops them all at the end. Stand-ins: a small registry, no scheduler (the pods name the machine), and
-two relays in place of the private paths by which a machine reaches the two services.
+relays in place of the private paths by which a machine reaches the two services, two paths to each.
 
 What it cannot show: ARM64, a sandboxed container runtime, a distribution's own way of starting the kubelet, admission rules,
 a proxy that checks requests on the way to the store, two real machines, or how long anything takes on other hardware.
@@ -19,7 +19,7 @@ a proxy that checks requests on the way to the store, two real machines, or how 
 import base64, collections, hashlib, http.client, http.server, io, json, os, secrets, signal, socket, ssl, subprocess, sys, tarfile, threading, time, urllib.parse
 
 PROGRAM, PAUSE, BIN, KC, SCR = [os.path.abspath(a) for a in sys.argv[1:6]]
-ETCD, API, KC_HTTP, KC_REAL, KC_MGMT, KC_NAME, BAO, BAO_CLUSTER, REGP, DOCP, KUBELET, M_KC, M_BAO = range(42101, 42114)
+ETCD, API, KC_HTTP, KC_REAL, KC_MGMT, KC_NAME, BAO, BAO_CLUSTER, REGP, DOCP, KUBELET, M_KC, M_BAO, M_KC2, M_BAO2 = range(42101, 42116)
 MACHINE = "127.0.0.3"                              # the address the machine's two private paths have, and that the store sees
 APPS = "127.0.0.2"                                 # the apps' own way to the store
 CLUSTER, ISS, AUD = "https://kubernetes.default.svc.cluster.local", "https://localhost:%d/realms/" % KC_NAME, "https://store.example.com"
@@ -109,6 +109,13 @@ class Road:
                 try: s.shutdown(socket.SHUT_RDWR)
                 except OSError: pass
         t = threading.Thread(target=pipe, args=(c, d), daemon=True); t.start(); pipe(d, c); t.join(); self.live -= {c, d}; c.close(); d.close()
+
+
+class Both:
+    """The machine's two ways to a service, set as one."""
+    def __init__(self, *roads): self.roads = roads
+    def set(self, mode):
+        for r in self.roads: r.set(mode)
 
 
 # --- the machine's log: every line the program writes there
@@ -349,11 +356,12 @@ def setup():
     sh("openssl", "genrsa", "-out", "sa.key", "2048")
     TLS = ssl.create_default_context(cafile=SCR + "/ca.pem"); TLS_STORE = ssl.create_default_context(cafile=SCR + "/ca.pem"); TLS_STORE.check_hostname = False   # this script's own calls only
     threading.Thread(target=machine_log, daemon=True).start()
-    ROADS = {"store": Road(MACHINE, M_BAO, BAO), "keycloak": Road(MACHINE, M_KC, KC_REAL), "keycloak, from the store": Road("127.0.0.1", KC_NAME, KC_REAL)}
+    ROADS = {"store 1": Road(MACHINE, M_BAO, BAO), "store 2": Road(MACHINE, M_BAO2, BAO), "keycloak 1": Road(MACHINE, M_KC, KC_REAL), "keycloak 2": Road(MACHINE, M_KC2, KC_REAL), "keycloak, from the store": Road("127.0.0.1", KC_NAME, KC_REAL)}
+    ROADS.update({s: Both(ROADS[s + " 1"], ROADS[s + " 2"]) for s in ("store", "keycloak")})
     put_program(PROGRAM); sh("cp", PROGRAM, SCR + "/plugins/registry-login-b")
     for c in ("a", "b"):
-        W(c + ".json", json.dumps({"identity": {"connect_to": "%s:%d" % (MACHINE, M_KC), "token_endpoint": ISS + c + "/protocol/openid-connect/token"},
-            "store": {"connect_to": "%s:%d" % (MACHINE, M_BAO), "url": "https://store.example.com", "namespace": c, "sign_in_mount": "image-pull", "sign_in_role": "image-pull", "logins_mount": "registry-logins", "logins_field": "value"},
+        W(c + ".json", json.dumps({"identity": {"connect_to": ["%s:%d" % (MACHINE, p) for p in (M_KC, M_KC2)], "token_endpoint": ISS + c + "/protocol/openid-connect/token"},
+            "store": {"connect_to": ["%s:%d" % (MACHINE, p) for p in (M_BAO, M_BAO2)], "url": "https://store.example.com", "namespace": c, "sign_in_mount": "image-pull", "sign_in_role": "image-pull", "logins_mount": "registry-logins", "logins_field": "value"},
             "ca_file": SCR + "/ca.pem", "log_socket": SCR + "/log.sock"}))
     W("providers.json", json.dumps({"apiVersion": "kubelet.config.k8s.io/v1", "kind": "CredentialProviderConfig", "providers": [{"name": "registry-login-" + c, "apiVersion": "credentialprovider.kubelet.k8s.io/v1",
         "defaultCacheDuration": "0s", "matchImages": ["*.*", "*.*.*", "*.*.*.*", "*.*.*.*.*"], "args": ["--config", SCR + "/" + c + ".json"],
@@ -383,7 +391,7 @@ state = "%s/state"
   runtime_type = "io.containerd.runc.v2"
 ''' % ((SCR,) * 5))
     W("bao.json", json.dumps({"storage": {"raft": {"path": SCR + "/bao", "node_id": "one"}}, "api_addr": "https://127.0.0.1:%d" % BAO, "cluster_addr": "https://127.0.0.1:%d" % BAO_CLUSTER, "listener": {"tcp": {"address": "127.0.0.1:%d" % BAO, "cluster_address": "127.0.0.1:%d" % BAO_CLUSTER, "tls_cert_file": SCR + "/store.crt", "tls_key_file": SCR + "/store.key"}}}))
-    for x in ("open/pause:1", "open/plain:1", "open/both:1", "acme/web:1", "acme/late:1", "acme/wrong:1", "acme/both:1", "acme/aged:1"): image(x)
+    for x in ("open/pause:1", "open/plain:1", "open/both:1", "acme/web:1", "acme/late:1", "acme/wrong:1", "acme/both:1", "acme/aged:1", "acme/way1:1", "acme/way2:1", "acme/way3:1"): image(x)
     serve(REGP, Registry)
     start("etcd", BIN + "/etcd", "--data-dir", SCR + "/etcd", "--listen-client-urls", "http://127.0.0.1:%d" % ETCD, "--advertise-client-urls", "http://127.0.0.1:%d" % ETCD, "--listen-peer-urls", "http://127.0.0.1:0")
     start("kube", BIN + "/kube-apiserver", "--etcd-servers=http://127.0.0.1:%d" % ETCD, "--bind-address=127.0.0.1", "--secure-port=%d" % API, "--tls-cert-file=tls.crt", "--tls-private-key-file=tls.key", "--token-auth-file=users.csv",
@@ -476,6 +484,15 @@ def two_registries():
     check("a public image first fetched while the store is silent runs, and is back after a crash with the services up", t is not None and t2 is not None, (t, t2))
 
 
+def one_way_down():
+    say("\n== One of the two ways to each service is down: an app whose image was never on the machine")
+    for i, (mode, down, moved) in enumerate((("shut", "1", "2"), ("silent", "1", "2"), ("shut", "2", None)), 1):
+        for s in ("store ", "keycloak "): ROADS[s + down].set(mode)
+        since = len(LINES); pod("a-dev", "way%d" % i, "web", REG + "/acme/way%d:1" % i); t = until(runs("a-dev", "way%d" % i), 120); l = [x[1] for x in LINES[since:] if x[1]["outcome"] == "served"]   # an app that waits asks again in between
+        for s in ("store ", "keycloak "): ROADS[s + down].set("open")
+        check("way %s %s: it starts, with its login" % (down, mode), t is not None and [x.get("moved") for x in l] == [moved], (t, l, said(since)))
+
+
 def outage():
     say("\n== The store stops answering. Each case is a fresh app, since Kubernetes pauses after a crash")
     IMG = REG + "/acme/web:1"; ROADS["store"].set("silent")
@@ -539,7 +556,7 @@ def old_token():
 
 
 def CHECKS():
-    P = pull(); machine_rights(P); door(P); two_registries(); outage(); taken_away(); awkward(P); old_token()
+    P = pull(); machine_rights(P); door(P); two_registries(); one_way_down(); outage(); taken_away(); awkward(P); old_token()
     hit = found(*SECRET); check("after all of it the login is still in no file", not hit, hit)
     left = [f for f in os.listdir(SCR + "/plugins")]; check("the program left no file beside itself", sorted(left) == ["registry-login-a", "registry-login-b"], left)
     say("RECORDED how the program's runs ended: %s" % dict(collections.Counter(said())))

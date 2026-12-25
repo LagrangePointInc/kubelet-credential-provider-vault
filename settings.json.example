@@ -1,10 +1,10 @@
 {
   "identity": {
-    "connect_to": "192.0.2.10:443",
+    "connect_to": ["192.0.2.10:443", "192.0.2.20:443"],
     "token_endpoint": "https://sign-in.example.com/realms/example/protocol/openid-connect/token"
   },
   "store": {
-    "connect_to": "192.0.2.11:8200",
+    "connect_to": ["192.0.2.11:8200", "192.0.2.21:8200"],
     "url": "https://store.example.com",
     "namespace": "example",
     "sign_in_mount": "image-pull",

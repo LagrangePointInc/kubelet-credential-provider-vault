@@ -24,8 +24,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,8 +152,8 @@ func newWorld(t *testing.T) *world {
 	w.identity = w.serve("identity", w.ca.server(t, identityName, time.Now().Add(time.Hour)), http.HandlerFunc(w.identityService))
 	w.store = w.serve("store", w.ca.server(t, storeName, time.Now().Add(time.Hour)), http.HandlerFunc(w.storeService))
 	w.settings = map[string]any{
-		"identity": map[string]any{"connect_to": w.identity.Listener.Addr().String(), "token_endpoint": "https://" + identityName + "/realms/example/token"},
-		"store": map[string]any{"connect_to": w.store.Listener.Addr().String(), "url": "https://" + storeName, "namespace": "a-customer",
+		"identity": map[string]any{"connect_to": []string{w.identity.Listener.Addr().String()}, "token_endpoint": "https://" + identityName + "/realms/example/token"},
+		"store": map[string]any{"connect_to": []string{w.store.Listener.Addr().String()}, "url": "https://" + storeName, "namespace": "a-customer",
 			"sign_in_mount": "a-door", "sign_in_role": "a-role", "logins_mount": "logins", "logins_field": "text"},
 		"ca_file": w.write("ca.pem", w.ca.pem), "log_socket": filepath.Join(w.dir, "log"),
 	}
@@ -194,6 +196,81 @@ func (w *world) serve(service string, cert tls.Certificate, h http.Handler) *htt
 	s.StartTLS()
 	w.t.Cleanup(s.Close)
 	return s
+}
+
+// roads sets the addresses of a service, in the order to try them.
+func (w *world) roads(service string, addresses ...string) {
+	w.settings[service].(map[string]any)["connect_to"] = addresses
+}
+
+// another is one more address of a service, as good as the first but for h,
+// which takes the calls whose path ends in one of the paths. What it is asked
+// is kept under label.
+func (w *world) another(service, label string, h http.HandlerFunc, paths ...string) string {
+	w.t.Helper()
+	name, good := identityName, w.identityService
+	if service == "store" {
+		name, good = storeName, w.storeService
+	}
+	return w.serve(label, w.ca.server(w.t, name, time.Now().Add(time.Hour)), http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		for _, p := range paths {
+			if strings.HasSuffix(r.URL.Path, p) {
+				h(rw, r)
+				return
+			}
+		}
+		good(rw, r)
+	})).Listener.Addr().String()
+}
+
+// dead is an address where nobody listens.
+func dead(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	return l.Addr().String()
+}
+
+// lost is an address that does not answer at all, as a machine that is
+// switched off: its queue is full, so the kernel drops every further packet.
+func lost(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	if err := errors.Join(syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}), syscall.Listen(fd, 0)); err != nil {
+		t.Fatal(err)
+	}
+	name, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(name.(*syscall.SockaddrInet4).Port))
+	for range 8 {
+		c, err := net.DialTimeout("tcp", address, 300*time.Millisecond)
+		if err != nil {
+			return address
+		}
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	t.Fatal("the address still answers")
+	return ""
+}
+
+// mute is an address that takes a connection and never says a word.
+func mute(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l.Addr().String()
 }
 
 func (w *world) identityService(rw http.ResponseWriter, r *http.Request) {
