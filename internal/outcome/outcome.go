@@ -54,6 +54,7 @@ var (
 	LoginNotThere      = Reason{17} // the login it names is not in the store
 	LoginUnusable      = Reason{18} // it is there, and is no Docker login document with a user and a password
 	LoginOtherRegistry = Reason{19} // it holds nothing for this image's registry
+	OutOfTime          = Reason{20} // the program was stopped or held up, by something else than a service
 )
 
 var rows = [...]row{
@@ -63,6 +64,7 @@ var rows = [...]row{
 	{"store_unreachable", Down}, {"store_untrusted", Down}, {"store_error", Down}, {"store_unreadable", Down}, {"store_refused", Refused},
 	{"store_cannot_check", Down},
 	{"no_login_named", Refused}, {"login_not_there", Refused}, {"login_unusable", Refused}, {"login_for_another_registry", Refused},
+	{"out_of_time", Refused},
 }
 
 // Name returns the reason's fixed word.
@@ -132,7 +134,12 @@ type Outcome struct {
 	TokenAge time.Duration // the cluster token's age when the identity service refused it; 0 when not known
 	SignedIn bool          // the store signed the program in
 	Ended    bool          // and that sign-in was ended
+	Moved    int           // how many times the program went on to a service's next address
 	Took     time.Duration
+	// Until is how long a Down holds, and is not in the line. From then on the
+	// program itself has lost more time than it may, and does not know what a
+	// service would have said.
+	Until time.Time
 }
 
 // Line is the run's one line, without a newline.
@@ -153,6 +160,9 @@ func (o Outcome) Line() string {
 	}
 	if o.SignedIn {
 		b = strconv.AppendBool(append(b, " sign_in_ended="...), o.Ended)
+	}
+	if o.Moved > 0 {
+		b = strconv.AppendInt(append(b, " moved="...), int64(o.Moved), 10)
 	}
 	b = strconv.AppendInt(append(b, " ms="...), o.Took.Milliseconds(), 10)
 	return string(b)

@@ -6,23 +6,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/config"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/outcome"
 	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/trade"
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
-const (
-	// callTimeout bounds each call whole: connection, handshake and answer.
-	// There are at most four, and the kubelet waits a minute.
-	callTimeout = 5 * time.Second
-	maxAnswer   = 4 << 20
-)
+const maxAnswer = 4 << 20
 
 // StoreCredentialFetcher trades the app's cluster token for a token of the
 // app's own sign-in, signs in to the store with it, reads the one login that
@@ -31,6 +28,8 @@ type StoreCredentialFetcher struct {
 	cfg       *config.Configuration
 	userAgent string
 	now       func() time.Time
+	// dial is the network, or what a test puts in its place.
+	dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // NewStoreCredentialFetcher returns a fetcher for the settings.
@@ -38,36 +37,104 @@ func NewStoreCredentialFetcher(cfg *config.Configuration, userAgent string) *Sto
 	return &StoreCredentialFetcher{cfg: cfg, userAgent: userAgent, now: time.Now}
 }
 
-// Fetch does the four calls.
-func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken, registry, repository string) (*credentialproviderV1.AuthConfig, outcome.Outcome) {
-	appToken, o := f.trade(ctx, serviceAccountToken)
-	if o.Reason != outcome.LoginServed {
-		return nil, o
-	}
-	s, o := f.signIn(ctx, appToken)
-	if o.Reason != outcome.LoginServed {
-		return nil, o
-	}
-	o.SignedIn = true
-	document, reason, status := f.read(ctx, s)
-	o.Ended = f.end(ctx, s)
-	if o.Reason = reason; reason != outcome.LoginServed {
-		if reason != outcome.NoLoginNamed {
-			o.Step, o.Status = outcome.Read, status
+// road is a service's addresses, all of which lead to the same service. at is
+// the one to ask next: the first in the settings, then the one that answered.
+type road struct {
+	addresses []string
+	at, moved int
+	took      time.Duration // by its calls, each counted for no longer than it may last
+}
+
+// ask makes one call, at the next address after every one that was down. The
+// first yes or no is the service's answer: a no is never taken elsewhere, or
+// the next one could undo it. When all were down, the last one's reason
+// stands. Once the time is up, every further call fails at once.
+func (r *road) ask(call func(address string) outcome.Reason) {
+	for tried := 1; ; tried++ {
+		begun := time.Now()
+		reason := call(r.addresses[r.at])
+		r.took += min(time.Since(begun), budget.Call)
+		if reason.Kind() != outcome.Down || tried == len(r.addresses) {
+			return
 		}
-		return nil, o
+		r.at = (r.at + 1) % len(r.addresses)
+		r.moved++
 	}
-	auth, reason := pick(document, registry, repository)
-	o.Reason = reason
-	return auth, o
+}
+
+// client connects to one address and to nothing else. Whichever it is, the
+// certificate must be for the host in the URL.
+func (f *StoreCredentialFetcher) client(address string) *http.Client {
+	c := trade.NewHTTPClient(f.cfg.Roots, budget.Call, address)
+	if t, ok := c.Transport.(*http.Transport); ok {
+		dial := t.DialContext
+		if f.dial != nil {
+			dial = func(ctx context.Context, network, _ string) (net.Conn, error) { return f.dial(ctx, network, address) }
+		}
+		t.DialContext = func(ctx context.Context, network, host string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, budget.Connect)
+			defer cancel()
+			return dial(ctx, network, host)
+		}
+		t.TLSHandshakeTimeout = budget.Connect
+	}
+	return c
+}
+
+// Fetch makes the three calls that decide. It asks nobody when they begin too
+// late: a service that would say no could then be reported as down. For the same
+// reason a "down" holds only until the services' own time and budget.Own have
+// passed since the first call began. Whoever answers judges that, and a signal.
+func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken, registry, repository string) (auth *credentialproviderV1.AuthConfig, o outcome.Outcome, end func(context.Context, *outcome.Outcome)) {
+	identity, store := &road{addresses: f.cfg.Identity.ConnectTo}, &road{addresses: f.cfg.Store.ConnectTo}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil, outcome.Outcome{Reason: outcome.InternalError}, nil
+	}
+	if time.Until(deadline) < budget.Decide-budget.Begin {
+		return nil, outcome.Outcome{Reason: outcome.RequestRefused}, nil
+	}
+	begun := time.Now()
+	defer func() { o.Until = begun.Add(identity.took + store.took + budget.Own) }()
+	appToken, o := f.trade(ctx, identity, serviceAccountToken)
+	if o.Reason != outcome.LoginServed {
+		o.Moved = identity.moved
+		return nil, o, nil
+	}
+	s, o := f.signIn(ctx, store, appToken)
+	if o.Reason != outcome.LoginServed {
+		o.Moved = identity.moved + store.moved
+		return nil, o, nil
+	}
+	document, reason, status := f.read(ctx, store, s)
+	switch reason {
+	case outcome.LoginServed:
+		auth, o.Reason = pick(document, registry, repository)
+	case outcome.NoLoginNamed:
+		o.Reason = reason
+	default:
+		o = outcome.Outcome{Reason: reason, Step: outcome.Read, Status: status}
+	}
+	o.SignedIn, o.Moved = true, identity.moved+store.moved
+	return auth, o, func(ctx context.Context, o *outcome.Outcome) {
+		o.Ended = f.end(ctx, store, s)
+		o.Moved = identity.moved + store.moved
+	}
 }
 
 // trade is the first call. LoginServed stands for "go on".
-func (f *StoreCredentialFetcher) trade(ctx context.Context, clusterToken string) (string, outcome.Outcome) {
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+func (f *StoreCredentialFetcher) trade(ctx context.Context, identity *road, clusterToken string) (token string, o outcome.Outcome) {
+	identity.ask(func(address string) outcome.Reason {
+		token, o = f.tradeAt(ctx, address, clusterToken)
+		return o.Reason
+	})
+	return token, o
+}
+
+func (f *StoreCredentialFetcher) tradeAt(ctx context.Context, address, clusterToken string) (string, outcome.Outcome) {
+	ctx, cancel := context.WithTimeout(ctx, budget.Call)
 	defer cancel()
-	client := trade.NewHTTPClient(f.cfg.Roots, callTimeout, f.cfg.Identity.ConnectTo)
-	r := trade.Do(ctx, client, f.cfg.Identity.TokenEndpoint, clusterToken, f.userAgent)
+	r := trade.Do(ctx, f.client(address), f.cfg.Identity.TokenEndpoint, clusterToken, f.userAgent)
 	o := outcome.Outcome{Step: outcome.Trade, Status: r.Status}
 	switch r.Failure {
 	case trade.NoFailure:
@@ -149,12 +216,20 @@ func cannotCheck(answer []byte) bool {
 type session struct{ token, vault, name string }
 
 // signIn is the second call.
-func (f *StoreCredentialFetcher) signIn(ctx context.Context, appToken string) (session, outcome.Outcome) {
+func (f *StoreCredentialFetcher) signIn(ctx context.Context, store *road, appToken string) (s session, o outcome.Outcome) {
+	store.ask(func(address string) outcome.Reason {
+		s, o = f.signInAt(ctx, address, appToken)
+		return o.Reason
+	})
+	return s, o
+}
+
+func (f *StoreCredentialFetcher) signInAt(ctx context.Context, address, appToken string) (session, outcome.Outcome) {
 	body, err := json.Marshal(map[string]string{"role": f.cfg.Store.SignInRole, "jwt": appToken})
 	if err != nil {
 		return session{}, outcome.Outcome{Reason: outcome.InternalError}
 	}
-	answer, reason, status := f.call(ctx, http.MethodPost, "auth/"+f.cfg.Store.SignInMount+"/login", "", body)
+	answer, reason, status := f.call(ctx, address, http.MethodPost, "auth/"+f.cfg.Store.SignInMount+"/login", "", body)
 	o := outcome.Outcome{Reason: reason, Step: outcome.SignIn, Status: status}
 	if reason == outcome.StoreRefused && status == http.StatusBadRequest && cannotCheck(answer) {
 		o.Reason = outcome.StoreCannotCheck
@@ -180,11 +255,19 @@ func (f *StoreCredentialFetcher) signIn(ctx context.Context, appToken string) (s
 
 // read is the third call. The two names must be plain ones: the store would
 // refuse any other path than the login's own, and none is asked for.
-func (f *StoreCredentialFetcher) read(ctx context.Context, s session) (string, outcome.Reason, int) {
+func (f *StoreCredentialFetcher) read(ctx context.Context, store *road, s session) (document string, reason outcome.Reason, status int) {
 	if !isName(s.vault) || !isName(s.name) {
 		return "", outcome.NoLoginNamed, 0
 	}
-	answer, reason, status := f.call(ctx, http.MethodGet, f.cfg.Store.LoginsMount+"/data/"+s.vault+"/"+s.name, s.token, nil)
+	store.ask(func(address string) outcome.Reason {
+		document, reason, status = f.readAt(ctx, address, s)
+		return reason
+	})
+	return document, reason, status
+}
+
+func (f *StoreCredentialFetcher) readAt(ctx context.Context, address string, s session) (string, outcome.Reason, int) {
+	answer, reason, status := f.call(ctx, address, http.MethodGet, f.cfg.Store.LoginsMount+"/data/"+s.vault+"/"+s.name, s.token, nil)
 	if reason == outcome.StoreRefused && status == http.StatusNotFound {
 		reason = outcome.LoginNotThere
 	}
@@ -206,17 +289,24 @@ func (f *StoreCredentialFetcher) read(ctx context.Context, s session) (string, o
 	return document, outcome.LoginServed, status
 }
 
-// end is the last call: the store's token is of no use after it.
-func (f *StoreCredentialFetcher) end(ctx context.Context, s session) bool {
-	_, reason, _ := f.call(ctx, http.MethodPost, "auth/token/revoke-self", s.token, []byte("{}"))
+// end is the last call: the store's token is of no use after it. It decides
+// nothing, so all addresses together have the time of one.
+func (f *StoreCredentialFetcher) end(ctx context.Context, store *road, s session) bool {
+	ctx, cancel := context.WithTimeout(ctx, budget.Call)
+	defer cancel()
+	var reason outcome.Reason
+	store.ask(func(address string) outcome.Reason {
+		_, reason, _ = f.call(ctx, address, http.MethodPost, "auth/token/revoke-self", s.token, []byte("{}"))
+		return reason
+	})
 	return reason == outcome.LoginServed
 }
 
-// call asks the store for one path. It returns the answer's body, whether the
+// call asks the store for one path at one address. It returns the answer's body, whether the
 // store said yes (LoginServed), no (StoreRefused) or nothing, and the status.
 // A transport error's text is dropped here.
-func (f *StoreCredentialFetcher) call(ctx context.Context, method, path, token string, body []byte) ([]byte, outcome.Reason, int) {
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+func (f *StoreCredentialFetcher) call(ctx context.Context, address, method, path, token string, body []byte) ([]byte, outcome.Reason, int) {
+	ctx, cancel := context.WithTimeout(ctx, budget.Call)
 	defer cancel()
 	base, err := url.Parse(f.cfg.Store.URL)
 	if err != nil {
@@ -234,7 +324,7 @@ func (f *StoreCredentialFetcher) call(ctx context.Context, method, path, token s
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := trade.NewHTTPClient(f.cfg.Roots, callTimeout, f.cfg.Store.ConnectTo).Do(req)
+	resp, err := f.client(address).Do(req)
 	if err != nil {
 		if trade.Classify(err) == trade.TLS {
 			return nil, outcome.StoreUntrusted, 0

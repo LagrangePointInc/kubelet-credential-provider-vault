@@ -15,8 +15,9 @@ This is a fork of
    assertion, RFC 7523; Keycloak takes Kubernetes tokens so) for a token of **the app's own sign-in**.
 3. It signs in at the store with it, on a JWT mount. The store's answer names one login: the sign-in's metadata `vault` and
    `name`, which the mount's role takes from the token's claims.
-4. It reads that one login, `<logins mount>/data/<vault>/<name>`, and ends the sign-in, whether or not the read worked.
+4. It reads that one login, `<logins mount>/data/<vault>/<name>`.
 5. It hands the kubelet the entry for this image's registry, to be used once. Nothing else in the login document is handed over.
+6. It ends the sign-in, whether or not the read worked, and writes its line to the log. Neither can undo the answer.
 
 What an app may read is for the store's policy to say, not for the program: give the role one templated path.
 
@@ -25,13 +26,50 @@ What an app may read is for the store's policy to say, not for the program: give
 The kubelet runs the program before every start of a container, not only before a download. It lets an account use an image
 that the account fetched before only if the program answers. So the program tells two cases apart:
 
-- **Nobody refused** (no answer within 5 seconds, a certificate that does not check, a sealed or broken store, an answer that
-  cannot be read): it answers with an entry **without a login**. An app whose image is on the machine starts; any other waits,
-  and the kubelet tries again.
+- **Nobody refused** (every address of the service gave no answer in time, a certificate that does not check, a sealed or broken
+  store, or an answer that cannot be read): it answers with an entry **without a login**. An app whose image is on the machine
+  starts; any other waits, and the kubelet tries again.
 - **Somebody refused** (the token endpoint or the store said no, no login is named, it is not there, or it is for another
   registry): it fails. An app whose right was taken away does not start, even if the image is on the machine.
 
+**The program's own lost time is never "nobody refused".** When it began too late, was stopped by a signal, or was held up for more
+than a second between or beyond its calls, it fails (`request_refused`, `out_of_time`), and the kubelet tries again.
+
 Whoever can take away a right and silence the store at once is not stopped from starting an image that is already there.
+
+## More than one address
+
+Each service may have up to three addresses. **All must lead to the same service**, under one name and one certificate authority:
+they are ways to it, such as two proxies, and not services of their own. A list is needed for a single address too; an address
+outside a list is refused.
+
+- The first is always tried first. The next is tried after anything that says "nobody refused", as above.
+- **A refusal is final.** It is never asked again at another address, and an address that was down before does not soften it.
+- After the sign-in, the store is asked first where it answered.
+
+An address that is switched off costs 2 seconds, and a call to one address has 4. Several silent ones can use up the time before
+the last is asked. That is "nobody refused" too: the services were silent, and an app must not stay down for it.
+
+## Time
+
+**The program ends within 30 seconds of its start**, half of what the kubelet waits. The kubelet reads the answer when the program
+has ended. Counted from the start:
+
+| Second | What |
+|---|---|
+| 5 | the settings and the request are there and the first call begins, or the run fails and nobody is asked |
+| 18 | the three calls that decide are cut off, as "nobody refused". They have 13 seconds at least: three calls of 4, and one to spare |
+| 20 | the kubelet has taken the whole answer, or the run fails |
+| 25 | ending the sign-in is cut off; it has 4 seconds at most |
+| 27 | the log has taken the line, or does not get it; it has 1 second at most |
+| 28 | the program ends whatever it still waits for (a file, or a reader of its standard error) |
+| 30 | it is gone. The 2 seconds are for the system, to start it and to clear it away |
+
+**It exits with 0 when the kubelet has the whole answer, and only then**, whatever comes after: the kubelet drops the answer of a program
+that failed. That is decided once, when the whole answer is out: in time, or the run fails. An entry without a login must be out within a
+second beside the time that the services took, and before any signal to stop. All limits are in [internal/budget](internal/budget/budget.go).
+
+On a machine too busy to run the program at all, no program can promise that.
 
 ## The log
 
@@ -41,8 +79,9 @@ One line for each run, to the machine's own log (journald or syslog, through the
     outcome=store_refused step=read status=403 sign_in_ended=true ms=180
 
 `outcome` is one of a fixed list ([internal/outcome](internal/outcome/outcome.go)). The line holds fixed words and numbers and
-nothing else: no name, no address, no text from an answer. When a run fails, the same line is on standard error, which the
-kubelet writes into its own log. `token_age_s` is there when the token endpoint refused: the kubelet keeps a service
+nothing else: no name, no address, no text from an answer. What Go's own libraries would log is dropped. When a run fails, the same line is on standard error, which the
+kubelet writes into its own log. `moved` is there when an address was down, and says how many times the program went on to the
+next one. `token_age_s` is there when the token endpoint refused: the kubelet keeps a service
 account's token for up to 80% of its hour, and an endpoint that limits a token's age refuses an older one. Set that limit to
 no less than an hour, or an app that crashes in between waits for the kubelet's next token.
 
@@ -54,9 +93,9 @@ setting, no file in the current folder.
 
 | Setting | What it is |
 |---|---|
-| `identity.connect_to` | the token endpoint's address and port. An IP address: no name is looked up |
-| `identity.token_endpoint` | its URL. The certificate must be for this host |
-| `store.connect_to` | the store's address and port |
+| `identity.connect_to` | the token endpoint's addresses with their ports, one to three in a list, in the order to try them. IP addresses: no name is looked up |
+| `identity.token_endpoint` | its URL. The certificate must be for this host, whichever address shows it |
+| `store.connect_to` | the store's addresses, the same way |
 | `store.url` | `https://` and the store's name, which the certificate must be for |
 | `store.namespace` | the namespace sent with every request |
 | `store.sign_in_mount`, `store.sign_in_role` | the JWT mount and the role to sign in with |

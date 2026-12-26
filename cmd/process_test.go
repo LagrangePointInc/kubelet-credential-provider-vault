@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/simonostendorf/kubelet-credential-provider-vault/internal/budget"
 )
 
 // One download: the four calls, the one entry, and nothing kept.
@@ -84,14 +86,14 @@ func TestDownIsNotRefused(t *testing.T) {
 					w.storeService(rw, r)
 				}
 			}))
-			w.settings[section].(map[string]any)["connect_to"] = s.Listener.Addr().String()
+			w.roads(section, s.Listener.Addr().String())
 		}
 	}
 	plain := func(section string) func(*world) { // answers, without TLS
 		return func(w *world) {
 			s := httptest.NewServer(answer(200, "{}"))
 			t.Cleanup(s.Close)
-			w.settings[section].(map[string]any)["connect_to"] = s.Listener.Addr().String()
+			w.roads(section, s.Listener.Addr().String())
 		}
 	}
 	const noKeys = `{"errors":["error configuring token validator: keyset configuration error: Get \"https://sign-in.example.com/realms/example/.well-known/openid-configuration\": EOF"]}`
@@ -196,7 +198,7 @@ func TestDownIsNotRefused(t *testing.T) {
 			if r.field("outcome") != c.reason {
 				t.Errorf("the line says %q, want %s", r.line(), c.reason)
 			}
-			if r.took > 15*time.Second {
+			if r.took > budget.Decide {
 				t.Errorf("it took %v: at most three calls can be without an answer", r.took)
 			}
 			if c.down {
@@ -296,9 +298,16 @@ func TestSettings(t *testing.T) {
 		{"an unknown name", "unknown_name", func(w *world) { w.settings["proxy"] = "http://192.0.2.1" }},
 		{"an unknown name inside", "unknown_name", set("store", "insecure_skip_verify", true)},
 		{"other capitals", "unknown_name", func(w *world) { w.settings["CA_File"] = w.settings["ca_file"]; delete(w.settings, "ca_file") }},
-		{"a name to look up", "store.connect_to", set("store", "connect_to", "store.example.com:8200")},
-		{"no port", "identity.connect_to", set("identity", "connect_to", "192.0.2.1")},
-		{"every address", "store.connect_to", set("store", "connect_to", "0.0.0.0:8200")},
+		{"a name to look up", "store.connect_to", set("store", "connect_to", []string{"store.example.com:8200"})},
+		{"no port", "identity.connect_to", set("identity", "connect_to", []string{"192.0.2.1"})},
+		{"every address", "store.connect_to", set("store", "connect_to", []string{"0.0.0.0:8200"})},
+		{"one address, not in a list", "identity.connect_to", set("identity", "connect_to", "192.0.2.1:443")},
+		{"a list of none", "store.connect_to", set("store", "connect_to", []string{})},
+		{"four addresses", "store.connect_to", set("store", "connect_to", []string{"192.0.2.1:1", "192.0.2.1:2", "192.0.2.1:3", "192.0.2.1:4"})},
+		{"a bad address behind a good one", "identity.connect_to", set("identity", "connect_to", []string{"192.0.2.1:443", "sign-in.example.com:443"})},
+		{"an address twice", "identity.connect_to", set("identity", "connect_to", []string{"192.0.2.1:443", "192.0.2.2:443", "192.0.2.1:443"})},
+		{"an address twice, spelled otherwise", "store.connect_to", set("store", "connect_to", []string{"192.0.2.1:443", "[::ffff:192.0.2.1]:443"})},
+		{"a null in the list", "store.connect_to", set("store", "connect_to", []any{"192.0.2.1:443", nil})},
 		{"no TLS", "store.url", set("store", "url", "http://store.example.com")},
 		{"a path", "store.url", set("store", "url", "https://store.example.com/v1")},
 		{"a login in the URL", "identity.token_endpoint", set("identity", "token_endpoint", "https://u:p@sign-in.example.com/token")},
@@ -381,7 +390,7 @@ func TestNothingElseSteers(t *testing.T) {
 	// The environment's authority is not trusted beside the file's.
 	w2 := newWorld(t)
 	s := w2.serve("identity", other.server(t, identityName, time.Now().Add(time.Hour)), http.HandlerFunc(w2.identityService))
-	w2.settings["identity"].(map[string]any)["connect_to"] = s.Listener.Addr().String()
+	w2.roads("identity", s.Listener.Addr().String())
 	if r := w2.run(imageName, env...); r.field("outcome") != "identity_untrusted" {
 		t.Errorf("%q: an authority that only the environment names", r.line())
 	}
@@ -518,7 +527,7 @@ func TestHostileAnswers(t *testing.T) {
 				go func(c net.Conn) { _ = c.(*tls.Conn).Handshake(); _ = c.Close() }(c)
 			}
 		}()
-		w.settings["store"].(map[string]any)["connect_to"] = l.Addr().String()
+		w.roads("store", l.Addr().String())
 		if r := w.run(imageName); r.code != 0 || r.field("outcome") != "store_unreachable" {
 			t.Errorf("%q", r.line())
 		}
