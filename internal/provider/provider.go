@@ -54,11 +54,22 @@ func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) ou
 	deciding, cancel := context.WithDeadline(ctx, start.Add(budget.Decide))
 	defer cancel()
 	authConfig, o, end := k.credentialFetcher.Fetch(deciding, request.ServiceAccountToken, registry, repository)
+	// Until when the answer holds, and whether a signal undoes it. A login is the
+	// store's word, and holds.
+	holding, until := context.WithoutCancel(ctx), start.Add(budget.Answer)
 	if o.Reason.Kind() == outcome.Down {
 		authConfig = &credentialproviderV1.AuthConfig{}
+		holding = ctx
+		if o.Until.Before(until) {
+			until = o.Until
+		}
 	}
-	if o.Reason.Kind() != outcome.Refused && !k.answer(ctx, start, registry, authConfig) {
-		o.Reason = outcome.AnswerUnsent
+	if o.Reason.Kind() != outcome.Refused && !k.answer(holding, until, registry, authConfig) {
+		if o.Reason.Kind() == outcome.Down && (ctx.Err() != nil || !time.Now().Before(until)) {
+			o.Reason = outcome.OutOfTime
+		} else {
+			o.Reason = outcome.AnswerUnsent
+		}
 	}
 	if end != nil {
 		ending, cancel := context.WithDeadline(context.WithoutCancel(ctx), start.Add(budget.End))
@@ -69,10 +80,9 @@ func (k *KubeletCredentialProvider) Run(ctx context.Context, start time.Time) ou
 }
 
 // answer hands the kubelet the entry for one registry, and reports whether it
-// took all of it. A signal stops the calls that decide, and neither the answer
-// to one that was heard nor the end of the sign-in.
-func (k *KubeletCredentialProvider) answer(ctx context.Context, start time.Time, registry string, authConfig *credentialproviderV1.AuthConfig) bool {
-	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), start.Add(budget.Answer))
+// has all of it while the entry still holds.
+func (k *KubeletCredentialProvider) answer(ctx context.Context, until time.Time, registry string, authConfig *credentialproviderV1.AuthConfig) bool {
+	ctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	response := &credentialproviderV1.CredentialProviderResponse{
 		CacheKeyType:  credentialproviderV1.ImagePluginCacheKeyType,

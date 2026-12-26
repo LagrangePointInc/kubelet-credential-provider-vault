@@ -37,6 +37,7 @@ import (
 // slowKubelet hands the request over late and takes the answer slowly.
 type slowKubelet struct {
 	request, answer time.Duration
+	empty           time.Duration // how long it takes an entry without a login, if not as long
 	deaf            bool          // both take their time, whatever the limit
 	hold            time.Duration // how long the program itself stands still in its first call
 
@@ -56,13 +57,20 @@ func (k *slowKubelet) ReadRequest(ctx context.Context) (*credentialproviderV1.Cr
 	}
 }
 
-func (k *slowKubelet) WriteResponse(ctx context.Context, _ *credentialproviderV1.CredentialProviderResponse) error {
+func (k *slowKubelet) WriteResponse(ctx context.Context, r *credentialproviderV1.CredentialProviderResponse) error {
 	late := ctx.Done()
 	if k.deaf {
 		late = nil
 	}
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	takes := k.answer
+	if k.empty != 0 && r.Auth["registry.example.com"].Username == "" {
+		takes = k.empty
+	}
 	select {
-	case <-time.After(k.answer):
+	case <-time.After(takes):
 		k.answered = time.Now()
 		return nil
 	case <-late:
@@ -272,6 +280,7 @@ func timed(t *testing.T, before time.Duration, k *slowKubelet, identity, store [
 func TestPromisedTime(t *testing.T) {
 	t.Parallel()
 	const slowly = budget.Answer - budget.Decide - time.Millisecond
+	const quickly = budget.Own - time.Millisecond // an entry without a login holds no longer
 	does := []string{lost, silent, broken, late}
 	var roads [][]string
 	for _, a := range does {
@@ -287,7 +296,7 @@ func TestPromisedTime(t *testing.T) {
 		for _, store := range roads {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				k := &slowKubelet{request: budget.Begin / 2, answer: slowly}
+				k := &slowKubelet{request: budget.Begin / 2, answer: slowly, empty: quickly}
 				took, o, endAsked, _ := timed(t, budget.Begin-budget.Begin/2-time.Millisecond, k, identity, store)
 				if k.answered.IsZero() || o.Reason.Kind() == outcome.Refused {
 					t.Fatalf("%v %v: no answer, though nobody refused (%s)", identity, store, o.Line())
@@ -306,7 +315,7 @@ func TestPromisedTime(t *testing.T) {
 			})
 		}
 	}
-	if lastAnswer != budget.Decide+slowly || longest != lastAnswer+budget.Call || ended == 0 {
+	if lastAnswer != budget.Decide+quickly || longest != lastAnswer+budget.Call || ended == 0 {
 		t.Errorf("the last answer after %v, the longest run %v, %d sign-ins ended: the worst was not reached", lastAnswer, longest, ended)
 	}
 	t.Logf("%d runs, the last answer after %v, the longest %v", 5*len(roads), lastAnswer, longest)
@@ -357,8 +366,8 @@ func TestOwnTime(t *testing.T) {
 	t.Parallel()
 	for hold, want := range map[time.Duration]outcome.Reason{
 		0:                                outcome.IdentityUnreachable,
-		budget.Call + budget.Own:         outcome.IdentityUnreachable,
-		budget.Call + budget.Own + 1:     outcome.OutOfTime,
+		budget.Call + budget.Own - 1:     outcome.IdentityUnreachable,
+		budget.Call + budget.Own:         outcome.OutOfTime,
 		budget.Decide - budget.Begin + 1: outcome.OutOfTime,
 	} {
 		synctest.Test(t, func(t *testing.T) {

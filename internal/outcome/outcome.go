@@ -136,6 +136,10 @@ type Outcome struct {
 	Ended    bool          // and that sign-in was ended
 	Moved    int           // how many times the program went on to a service's next address
 	Took     time.Duration
+	// Until is how long a Down holds, and is not in the line. From then on the
+	// program itself has lost more time than it may, and does not know what a
+	// service would have said.
+	Until time.Time
 }
 
 // Line is the run's one line, without a newline.

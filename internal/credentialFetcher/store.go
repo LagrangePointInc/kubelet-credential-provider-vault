@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -84,8 +83,8 @@ func (f *StoreCredentialFetcher) client(address string) *http.Client {
 
 // Fetch makes the three calls that decide. It asks nobody when they begin too
 // late: a service that would say no could then be reported as down. For the same
-// reason it says "down" only when the services had their time: not when a signal
-// stopped the program, or when it was held up for longer than budget.Own.
+// reason a "down" holds only until the services' own time and budget.Own have
+// passed since the first call began. Whoever answers judges that, and a signal.
 func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken, registry, repository string) (auth *credentialproviderV1.AuthConfig, o outcome.Outcome, end func(context.Context, *outcome.Outcome)) {
 	identity, store := &road{addresses: f.cfg.Identity.ConnectTo}, &road{addresses: f.cfg.Store.ConnectTo}
 	deadline, ok := ctx.Deadline()
@@ -96,12 +95,7 @@ func (f *StoreCredentialFetcher) Fetch(ctx context.Context, serviceAccountToken,
 		return nil, outcome.Outcome{Reason: outcome.RequestRefused}, nil
 	}
 	begun := time.Now()
-	defer func() {
-		own := time.Since(begun) - identity.took - store.took
-		if o.Reason.Kind() == outcome.Down && (own > budget.Own || errors.Is(ctx.Err(), context.Canceled)) {
-			o.Reason = outcome.OutOfTime
-		}
-	}()
+	defer func() { o.Until = begun.Add(identity.took + store.took + budget.Own) }()
 	appToken, o := f.trade(ctx, identity, serviceAccountToken)
 	if o.Reason != outcome.LoginServed {
 		o.Moved = identity.moved

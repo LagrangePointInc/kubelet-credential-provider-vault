@@ -66,7 +66,8 @@ has ended. Counted from the start:
 | 30 | it is gone. The 2 seconds are for the system, to start it and to clear it away |
 
 **It exits with 0 when the kubelet has the whole answer, and only then**, whatever comes after: the kubelet drops the answer of a program
-that failed. All limits are in [internal/budget](internal/budget/budget.go).
+that failed. That is decided once, when the whole answer is out: in time, or the run fails. An entry without a login must be out within a
+second beside the time that the services took, and before any signal to stop. All limits are in [internal/budget](internal/budget/budget.go).
 
 On a machine too busy to run the program at all, no program can promise that.
 
@@ -78,7 +79,7 @@ One line for each run, to the machine's own log (journald or syslog, through the
     outcome=store_refused step=read status=403 sign_in_ended=true ms=180
 
 `outcome` is one of a fixed list ([internal/outcome](internal/outcome/outcome.go)). The line holds fixed words and numbers and
-nothing else: no name, no address, no text from an answer. When a run fails, the same line is on standard error, which the
+nothing else: no name, no address, no text from an answer. What Go's own libraries would log is dropped. When a run fails, the same line is on standard error, which the
 kubelet writes into its own log. `moved` is there when an address was down, and says how many times the program went on to the
 next one. `token_age_s` is there when the token endpoint refused: the kubelet keeps a service
 account's token for up to 80% of its hour, and an endpoint that limits a token's age refuses an older one. Set that limit to

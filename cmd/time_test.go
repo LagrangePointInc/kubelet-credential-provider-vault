@@ -3,7 +3,10 @@ package cmd_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -256,5 +259,115 @@ func stopped(t *testing.T, call string, stop func(*os.Process) error) {
 	}
 	if ended := strings.Contains(line, " sign_in_ended=true "); ended != (call == "read") {
 		t.Errorf("%s: %q, want a sign-in that was made ended", call, line)
+	}
+}
+
+// The kubelet is answered or refused, and that is decided once, when the whole
+// answer is out. The kubelet's pipe is full here, so the answer waits, and what
+// happens then, or what the kubelet reads too late, counts (PLT403P6).
+func TestDecidedOnce(t *testing.T) {
+	t.Parallel()
+	term := func(p *os.Process) error { return p.Signal(syscall.SIGTERM) }
+	for name, c := range map[string]struct {
+		down    bool                    // the identity service, else all is well
+		slowEnd bool                    // the end of the sign-in waits
+		do      func(*os.Process) error // done while the answer waits
+		read    time.Duration           // when the kubelet reads, after the last call that decides
+		outcome string
+	}{
+		"down, read at once":                  {down: true, outcome: "identity_error"},
+		"down, then a signal":                 {down: true, do: term, read: 200 * time.Millisecond, outcome: "out_of_time"},
+		"down, then held up":                  {down: true, read: budget.Own + 300*time.Millisecond, outcome: "out_of_time"},
+		"served, read late":                   {read: 3 * time.Second, outcome: "served"},
+		"served, then a signal":               {do: term, read: 200 * time.Millisecond, outcome: "served"},
+		"served, read when the time is up":    {slowEnd: true, read: budget.Answer + time.Second, outcome: "answer_unsent"},
+		"served, stopped until after the end": {do: func(p *os.Process) error { return p.Signal(syscall.SIGSTOP) }, read: budget.Exit + time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			decided := make(chan bool, 1)
+			if c.down {
+				w.onTrade = func(rw http.ResponseWriter, r *http.Request) {
+					answer(502, "")(rw, r)
+					decided <- true
+				}
+			} else {
+				good := w.document
+				w.onRead = func(rw http.ResponseWriter, _ *http.Request) {
+					d, _ := json.Marshal(map[string]any{"data": map[string]any{"data": map[string]any{"text": good}}})
+					_, _ = rw.Write(d)
+					decided <- true
+				}
+			}
+			if c.slowEnd {
+				w.onEnd = silent
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, binary, "--config", w.settingsFile())
+			var stderr bytes.Buffer
+			read, write := fullPipe(t, 0)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = strings.NewReader(requestFor(imageName, w.clusterToken)), write, &stderr, kubeletEnv
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			<-decided
+			begun := time.Now()
+			if c.do != nil {
+				time.Sleep(100 * time.Millisecond) // for the answer to begin; it is as true when it has not
+				if err := c.do(cmd.Process); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(c.read - time.Since(begun))
+			go func() { _, _ = io.Copy(io.Discard, read) }()
+			_ = cmd.Process.Signal(syscall.SIGCONT)
+			_ = cmd.Wait()
+			want := 1
+			if c.outcome != "" && c.outcome != "out_of_time" && c.outcome != "answer_unsent" {
+				want = 0
+			}
+			line := stderr.String()
+			buf := make([]byte, 65536)
+			_ = w.log.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			if n, err := w.log.Read(buf); err == nil {
+				_, line, _ = strings.Cut(string(buf[:n]), "]: ")
+			}
+			if got := cmd.ProcessState.ExitCode(); got != want || c.outcome != "" && !strings.HasPrefix(line, "outcome="+c.outcome+" ") {
+				t.Errorf("code %d, %q, want %d and %s", got, line, want, c.outcome)
+			}
+		})
+	}
+}
+
+// Go's libraries can write a line of their own to standard error, which the
+// kubelet logs. This one, a server that speaks out of turn, is let out nowhere.
+func TestLibraryIsSilent(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	said := canary()
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{NextProtos: []string{"h2"}, Certificates: []tls.Certificate{w.ca.server(t, identityName, time.Now().Add(time.Hour))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			// HTTP/2: settings, then a frame for a stream that nobody opened.
+			_, _ = c.Write([]byte("\x00\x00\x00\x04\x00\x00\x00\x00\x00"))
+			_, _ = c.Write(append([]byte{0, 0, byte(len(said)), 0, 0, 0, 0, 0, 99}, said...))
+			time.Sleep(time.Second)
+			_ = c.Close()
+		}
+	}()
+	w.roads("identity", l.Addr().String())
+	r := w.run(imageName)
+	if r.code != 0 || r.field("outcome") != "identity_unreachable" || r.stderr != "" {
+		t.Errorf("code %d, %q, standard error %q", r.code, r.line(), r.stderr)
 	}
 }

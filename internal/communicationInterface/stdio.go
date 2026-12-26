@@ -3,15 +3,23 @@ package communicationInterface
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"sync/atomic"
+	"sync"
+	"time"
 
 	credentialproviderV1 "k8s.io/kubelet/pkg/apis/credentialprovider/v1"
 )
 
-type StdIOCommunicationInterface struct{ answered atomic.Bool }
+// StdIOCommunicationInterface is the kubelet at the program's standard input
+// and output. It owns the run's one decision: see settle.
+type StdIOCommunicationInterface struct {
+	mu      sync.Mutex
+	settled bool
+	refusal error // once settled: nil when the kubelet is answered
+}
 
 func NewStdIOCommunicationInterface() *StdIOCommunicationInterface {
 	return &StdIOCommunicationInterface{}
@@ -81,35 +89,61 @@ func (p *StdIOCommunicationInterface) WriteResponse(ctx context.Context, respons
 	if err != nil {
 		return fmt.Errorf("failed to marshal response: %w", err)
 	}
+	if over(ctx) != nil {
+		return p.settle(ctx, errNotWhole)
+	}
 
 	// write to stdout, which waits for ever when nobody reads it
 	done := make(chan error, 1)
 	go func() {
 		_, err := os.Stdout.Write(append(data, '\n'))
-		if err == nil {
-			p.answered.Store(true)
-		}
-		done <- err
+		done <- p.settle(ctx, err)
 	}()
 
-	// handle context cancellation
 	select {
 	case <-ctx.Done():
-		if p.Answered() {
-			return nil
-		}
-		return ctx.Err()
+		return p.settle(ctx, errNotWhole)
 	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("failed to write to stdout: %w", err)
-		}
+		return err
 	}
-
-	return nil
 }
 
-// Answered reports whether the whole answer is on standard output. It alone
-// decides the program's exit status. The kubelet drops a failed program's
-// answer, so one that was delivered must not fail whatever comes after it; and
-// a part of one must not succeed.
-func (p *StdIOCommunicationInterface) Answered() bool { return p.answered.Load() }
+var (
+	errNotWhole = errors.New("the answer is not whole")
+	errRefused  = errors.New("the run was refused")
+)
+
+// over returns why the context is over, or nil. It looks at the clock itself:
+// a context learns of its deadline from a timer, which can come late.
+func over(ctx context.Context) error {
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return ctx.Err()
+}
+
+// settle decides, once and for the whole program, whether the kubelet is
+// answered or refused, and returns nil for answered. The first call decides and
+// every later one gets the same. It is answered when the whole answer is out
+// (written is nil) and the context is not over at this moment. The kubelet
+// takes nothing before the program has ended with 0, so what was written
+// before a refusal has no effect, and nor has a write that ends after one.
+//
+// Nothing in here waits, so nobody waits for the lock.
+func (p *StdIOCommunicationInterface) settle(ctx context.Context, written error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.settled {
+		p.settled, p.refusal = true, written
+		if written == nil {
+			p.refusal = over(ctx)
+		}
+	}
+	return p.refusal
+}
+
+// Answered reports what was decided. It alone gives the program's exit status.
+// A run that nothing has decided yet is refused by asking, for good.
+func (p *StdIOCommunicationInterface) Answered() bool {
+	return p.settle(context.Background(), errRefused) == nil
+}

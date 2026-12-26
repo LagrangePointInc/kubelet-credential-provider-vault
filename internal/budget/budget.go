@@ -38,8 +38,9 @@ const (
 	// Call is one call to one address whole: connection, handshake and answer.
 	// The end of the sign-in has as much for all addresses together.
 	Call = 4 * time.Second
-	// Own is the program's own work between the calls that decide. When it took
-	// more, the program was held up, and a silence is not the service's.
+	// Own is the program's own work from the first call that decides until an
+	// answer without a login is out, beside the calls. When it took more, the
+	// program was held up, and a silence is not the service's.
 	Own = time.Second
 	// Connect is a connection, and then the handshake: an address that is
 	// switched off costs this and not a whole call.

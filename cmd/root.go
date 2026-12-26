@@ -4,6 +4,8 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -40,6 +42,8 @@ func Execute() int {
 		os.Exit(exitCode())
 	})
 	confined := confine.Start()
+	// Go's libraries write here by themselves, what a service sent included.
+	log.SetOutput(io.Discard)
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "--version":
 		fmt.Println(version)
