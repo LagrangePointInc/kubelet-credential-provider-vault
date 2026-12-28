@@ -7,13 +7,6 @@ updates:
     target-branch: main
     labels:
       - "area: dependencies"
-  - package-ecosystem: devcontainers
-    directory: /
-    schedule:
-      interval: daily
-    target-branch: main
-    labels:
-      - "area: dependencies"
   - package-ecosystem: gomod
     directory: /
     schedule:
