@@ -1,138 +1,161 @@
 # Kubelet Credential Provider Vault
 
-A [Kubernetes Kubelet Image Credential Provider](https://kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/) for [HashiCorp Vault](https://www.hashicorp.com/en/products/vault).
+A [Kubernetes kubelet image credential provider](https://kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/)
+that fetches a private image's registry login from [OpenBao](https://openbao.org) or HashiCorp Vault at the moment of the
+download. No copy of the login is in the cluster or on the machine.
 
-> [!CAUTION]
-> This credential provider **relies on the new `KubeletServiceAccountTokenForCredentialProviders` feature** which was introduced in Kubernetes 1.33 in **alpha state**.
+This is a fork of
+[simonostendorf/kubelet-credential-provider-vault](https://github.com/simonostendorf/kubelet-credential-provider-vault).
+[FORK.md](FORK.md) says what it changed, and which commit of the original it was last compared with.
 
-# Kubelet Credential Provider Vault
+## One download
 
-This repository contains the Kubelet Credential Provider Vault - a go binary functioning as kubelet plugin to provide image registry credentials stored in HashiCorp Vault.
+1. The kubelet starts the program with the image's name and a token of the app's service account, on standard input.
+2. The program trades that token at an OAuth 2.0 token endpoint (the client credentials grant with the token as the client's
+   assertion, RFC 7523; Keycloak takes Kubernetes tokens so) for a token of **the app's own sign-in**.
+3. It signs in at the store with it, on a JWT mount. The store's answer names one login: the sign-in's metadata `vault` and
+   `name`, which the mount's role takes from the token's claims.
+4. It reads that one login, `<logins mount>/data/<vault>/<name>`.
+5. It hands the kubelet the entry for this image's registry, to be used once. Nothing else in the login document is handed over.
+6. It ends the sign-in, whether or not the read worked, and writes its line to the log. Neither can undo the answer.
 
-## Usage
+What an app may read is for the store's policy to say, not for the program: give the role one templated path.
 
-The plugin reads the `CredentialProviderRequest` via stdin, fetches the credentials from Vault and writes the `CredentialProviderResponse` to stdout.
+## When a service is down
 
-The plugin will authenticate against Vault using the provided service account token (**Attention: this is only available in Kubernetes 1.33+**) using the [kubernetes auth method](https://developer.hashicorp.com/vault/docs/auth/kubernetes).
+The kubelet runs the program before every start of a container, not only before a download. It lets an account use an image
+that the account fetched before only if the program answers. So the program tells two cases apart:
 
-The plugin will fetch the credentials from the provided secret mount and secret name.
-The secret must be structured as follows:
+- **Nobody refused** (every address of the service gave no answer in time, a certificate that does not check, a sealed or broken
+  store, or an answer that cannot be read): it answers with an entry **without a login**. An app whose image is on the machine
+  starts; any other waits, and the kubelet tries again.
+- **Somebody refused** (the token endpoint or the store said no, no login is named, it is not there, or it is for another
+  registry): it fails. An app whose right was taken away does not start, even if the image is on the machine.
 
-```json
-{
-	"password": "my-password",
-	"username": "my-username"
-}
-```
+**The program's own lost time is never "nobody refused".** When it began too late, was stopped by a signal, or was held up for more
+than a second between or beyond its calls, it fails (`request_refused`, `out_of_time`), and the kubelet tries again.
 
-### Supported CredentialProvider APIs
+Whoever can take away a right and silence the store at once is not stopped from starting an image that is already there.
 
-The plugin supports the following versions of the `CredentialProviderRequest`:
+## More than one address
 
-- [`credentialprovider.kubelet.k8s.io/v1`](https://kubernetes.io/docs/reference/config-api/kubelet-credentialprovider.v1/) (>= Kubernetes v1.26)
+Each service may have up to three addresses. **All must lead to the same service**, under one name and one certificate authority:
+they are ways to it, such as two proxies, and not services of their own. A list is needed for a single address too; an address
+outside a list is refused.
 
-### Needed Feature Flags
+- The first is always tried first. The next is tried after anything that says "nobody refused", as above.
+- **A refusal is final.** It is never asked again at another address, and an address that was down before does not soften it.
+- After the sign-in, the store is asked first where it answered.
 
-And again: this plugin **relies on the new `KubeletServiceAccountTokenForCredentialProviders` feature** which was introduced in Kubernetes 1.33 in **alpha state**.
+An address that is switched off costs 2 seconds, and a call to one address has 4. Several silent ones can use up the time before
+the last is asked. That is "nobody refused" too: the services were silent, and an app must not stay down for it.
 
-To use this credential provider, you need to enable the feature gate in your cluster configuration.
+## Time
 
-### Configuration
+**The program ends within 30 seconds of its start**, half of what the kubelet waits. The kubelet reads the answer when the program
+has ended. Counted from the start:
 
-The application supports different ways for configuration.
+| Second | What |
+|---|---|
+| 5 | the settings and the request are there and the first call begins, or the run fails and nobody is asked |
+| 18 | the three calls that decide are cut off, as "nobody refused". They have 13 seconds at least: three calls of 4, and one to spare |
+| 20 | the kubelet has taken the whole answer, or the run fails |
+| 25 | ending the sign-in is cut off; it has 4 seconds at most |
+| 27 | the log has taken the line, or does not get it; it has 1 second at most |
+| 28 | the program ends whatever it still waits for (a file, or a reader of its standard error) |
+| 30 | it is gone. The 2 seconds are for the system, to start it and to clear it away |
 
-- command line flags
-- environment variables
-- configuration file (yaml)
-- .env file
+**It exits with 0 when the kubelet has the whole answer, and only then**, whatever comes after: the kubelet drops the answer of a program
+that failed. That is decided once, when the whole answer is out: in time, or the run fails. An entry without a login must be out within a
+second beside the time that the services took, and before any signal to stop. All limits are in [internal/budget](internal/budget/budget.go).
 
-The following configuration options are available:
+On a machine too busy to run the program at all, no program can promise that.
 
-| Flag                           | Description                                                                                                     | Environment Variable         | Config File Path           | Required | Default                                   |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------- | ---------------------------- | -------------------------- | -------- | ----------------------------------------- |
-| `--config`                     | configuration file to use. If not set, the application will look for `./kubelet-credential-provider-vault.yaml` | -                            | -                          | no       | -                                         |
-| `--log-file`                   | file the logger will write to                                                                                   | `LOG_FILE`                   | `log.file`                 | no       | `./kubelet-credential-provider-vault.log` |
-| `--log-level`                  | log level to use. Possible values: debug, info, warn, error                                                     | `LOG_LEVEL`                  | `log.level`                | no       | `info`                                    |
-| `--log-enabled`                | enable or disable logging                                                                                       | `LOG_ENABLED`                | `log.enabled`              | no       | `true`                                    |
-| `--vault-addr`                 | address of the Vault server                                                                                     | `VAULT_ADDR`                 | `vault.addr`               | yes      | -                                         |
-| `--vault-insecure-skip-verify` | skip TLS verification of the Vault server                                                                       | `VAULT_INSECURE_SKIP_VERIFY` | `vault.insecureSkipVerify` | no       | `false`                                   |
-| `--vault-auth-method`          | name of the auth method to use. Possible values: kubernetes                                                     | `VAULT_AUTH_METHOD`          | `vault.auth.method`        | no       | `kubernetes`                              |
-| `--vault-auth-mount`           | name of the auth mount to use                                                                                   | `VAULT_AUTH_MOUNT`           | `vault.auth.mount`         | yes      | -                                         |
-| `--vault-auth-role`            | name of the auth role to use                                                                                    | `VAULT_AUTH_ROLE`            | `vault.auth.role`          | yes      | -                                         |
-| `--vault-secret-mount`         | name of the secret mount to use                                                                                 | `VAULT_SECRET_MOUNT`         | `vault.secret.mount`       | yes      | -                                         |
-| `--vault-secret-name`          | name of the secret to use                                                                                       | `VAULT_SECRET_NAME`          | `vault.secret.name`        | yes      | -                                         |
+## The log
 
-### Usage with kubelet
+One line for each run, to the machine's own log (journald or syslog, through the socket in the settings):
 
-The binary must be added to all nodes in the cluster (where the kubelet is running).
+    outcome=served sign_in_ended=true ms=212
+    outcome=store_refused step=read status=403 sign_in_ended=true ms=180
 
-The folder where the binary is located must be references in the `--image-credential-provider-bin-dir` kubelet flag.
-The name of the binary must be the same as in the following configuration file.
+`outcome` is one of a fixed list ([internal/outcome](internal/outcome/outcome.go)). The line holds fixed words and numbers and
+nothing else: no name, no address, no text from an answer. What Go's own libraries would log is dropped. When a run fails, the same line is on standard error, which the
+kubelet writes into its own log. `moved` is there when an address was down, and says how many times the program went on to the
+next one. `token_age_s` is there when the token endpoint refused: the kubelet keeps a service
+account's token for up to 80% of its hour, and an endpoint that limits a token's age refuses an older one. Set that limit to
+no less than an hour, or an app that crashes in between waits for the kubelet's next token.
 
-Example configuration file:
-You can read more about the configuration file in the [official documentation](https://kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/).
+## Settings
+
+One JSON file, [settings.json.example](settings.json.example), named by its absolute path. Every setting is needed, and an
+unknown one is refused. **Nothing else changes what the program does:** no other flag, no environment variable, no proxy
+setting, no file in the current folder.
+
+| Setting | What it is |
+|---|---|
+| `identity.connect_to` | the token endpoint's addresses with their ports, one to three in a list, in the order to try them. IP addresses: no name is looked up |
+| `identity.token_endpoint` | its URL. The certificate must be for this host, whichever address shows it |
+| `store.connect_to` | the store's addresses, the same way |
+| `store.url` | `https://` and the store's name, which the certificate must be for |
+| `store.namespace` | the namespace sent with every request |
+| `store.sign_in_mount`, `store.sign_in_role` | the JWT mount and the role to sign in with |
+| `store.logins_mount`, `store.logins_field` | the key-value mount, version 2, and the field that holds the login |
+| `ca_file` | the certificate authorities to trust, for both services, and no others |
+| `log_socket` | the machine's log, usually `/dev/log` |
+
+The file holds no secret. It decides where tokens are sent, so only root may write to it.
+
+A login is a Docker login document (`{"auths": {"registry.example.com": {"auth": "..."}}}`), with `auth`, or `username` and
+`password`. `https://index.docker.io/v1/` stands for Docker Hub. An entry may go on with a path. A pattern (`*.example.com`)
+matches nothing.
+
+## With the kubelet
+
+Kubernetes 1.34 or later, where service account tokens for credential providers are on by default.
 
 ```yaml
 apiVersion: kubelet.config.k8s.io/v1
 kind: CredentialProviderConfig
 providers:
-  - apiVersion: credentialprovider.kubelet.k8s.io/v1
-    name: vault
-    matchImages:
-      - "registry.example.com"
-    defaultCacheDuration: 1m
-    args:
-      - --vault-addr="https://vault.example.com"
-      - --vault-auth-method="kubernetes"
-      - --vault-auth-mount="kubernetes"
-      - --vault-auth-role="example"
-      - --vault-secret-mount="secret"
-      - --vault-secret-path="example"
-    env: []
+  - name: kubelet-credential-provider-vault # the file's name in --image-credential-provider-bin-dir
+    apiVersion: credentialprovider.kubelet.k8s.io/v1
+    matchImages: ["*.*", "*.*.*", "*.*.*.*"]
+    defaultCacheDuration: 0s
+    args: ["--config", "/etc/registry-login/settings.json"]
     tokenAttributes:
-      serviceAccountTokenAudience: "example"
+      serviceAccountTokenAudience: https://sign-in.example.com/realms/example
+      cacheType: ServiceAccount
       requireServiceAccount: true
+      requiredServiceAccountAnnotationKeys: ["registry-login.example.com/fetch"]
 ```
 
-The configuration file must also be placed on all nodes and must be referenced in the `--image-credential-provider-config` kubelet flag.
+**If apps on one machine must not use each other's private images,** set the kubelet's `imagePullCredentialsVerificationPolicy` to
+`AlwaysVerify`. By default the kubelet lets every app use an image of which it has no record that it fetched it. Kubernetes 1.36.4
+drops that record for the images in use whenever the machine's disk passes the limit for clearing images away (85% full unless set).
+The price of `AlwaysVerify`: after such a clearing, an app does not start again while a service is down, until the record is there anew.
+
+## Tests
+
+- `make test`: the program as a process, against services made for the test, for every answer they can give.
+- [tests/machine](tests/machine/machine_test.py): the program with a real kubelet, containerd, Keycloak and OpenBao. It says at
+  its top what it needs and what it cannot show. Run it at each new Kubernetes version.
 
 ## Releases
 
-The plugin will be released using [Semantic Versioning](https://semver.org/).
+A release holds the program for linux/amd64 and linux/arm64, static, and `SHA256SUMS`. A tag `vX.Y.Z` on `main` makes a **draft**;
+a person publishes it.
 
-The releases are available on the [Releases](https://github.com/simonostendorf/kubelet-credential-provider-vault/releases) page.
-You can find the release notes for each release there.
-
-### Binaries
-
-The following binaries are available:
-
-- linux/amd64
-- linux/arm64
-
-## Contributing and Development
-
-Contributions are welcome!
-Maybe I will add a `CONTRIBUTING.md` file in the future to provide more information about the contribution process.
-Please feel free to open an issue or a pull request if you have any questions or suggestions.
-If you want to contribute to the project, please fork the repository and create a new branch for your changes.
+1. Set `version` in [cmd/root.go](cmd/root.go), merge, and tag that commit: `git tag -a vX.Y.Z -m vX.Y.Z`.
+2. Do what the draft's text says: compare the tag's commit, build the files again with `scripts/release-check.sh` (the same
+   commit gives the same bytes on any machine), and check GitHub's build record.
+3. Publish.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE.md).
+[MIT](LICENSE.md), as the original. The trade at the token endpoint is the package `trade` of
+[squawk](https://github.com/LagrangePointInc/squawk), Copyright 2026 Lagrange Point, Inc., under the Apache License 2.0; its
+license and notice are in that repository.
 
-## Security Policy
+## Security
 
-Please see our [Security Policy](SECURITY.md) for information about supported versions and how to report security vulnerabilities.
-
-## References
-
-More information about the CredentialProvider API can be found here:
-
-- [https://pkg.go.dev/k8s.io/kubelet/pkg/apis/credentialprovider](https://pkg.go.dev/k8s.io/kubelet/pkg/apis/credentialprovider)
-- [https://kubernetes.io/docs/reference/config-api/kubelet-credentialprovider.v1/](https://kubernetes.io/docs/reference/config-api/kubelet-credentialprovider.v1/)
-- [https://kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/](https://kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/)
-- [https://hyperconnect.github.io/2022/02/21/no-more-image-pull-secrets.html](https://hyperconnect.github.io/2022/02/21/no-more-image-pull-secrets.html)
-- [https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/2133-kubelet-credential-providers#credential-provider-configuration](https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/2133-kubelet-credential-providers#credential-provider-configuration)
-- [https://github.com/adisky/sample-credential-provider](https://github.com/adisky/sample-credential-provider)
-- [https://github.com/kubernetes/cloud-provider-aws/tree/master/cmd/ecr-credential-provider](https://github.com/kubernetes/cloud-provider-aws/tree/master/cmd/ecr-credential-provider)
+[SECURITY.md](SECURITY.md)
